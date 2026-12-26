@@ -1,6 +1,7 @@
 import { el, icon, toast, esc } from '../ui/dom.js';
 import { MEDITATIONS, SOUNDS, BREATH_PATTERNS, SOS_STEPS } from '../data/content.js';
 import { playAmbient, stopAmbient, chime, beep } from '../modules/audio.js';
+import { createSpeaker, speechSupported, voiceLabel, indicVoiceAvailable } from '../modules/recitation.js';
 import { addSession, addXP, bumpStat, getSettings, isMantraDone, setMantraDone, addChantSession, get, set, getCustomMantras, addCustomMantra, removeCustomMantra } from '../modules/storage.js';
 import { playWorkout } from '../modules/player.js';
 import { bySection } from '../data/exercises.js';
@@ -10,6 +11,171 @@ let tab = 'meditate';
 let session = null;
 let malaCount = 0;
 const CIRC = 2 * Math.PI * 60;
+
+// ---------- Mind Studio mantra audio (Morning Mantra + Japa Mala) ----------
+const AUDIO_SPEEDS = [0.7, 0.85, 1, 1.15];
+const AUDIO_REPEATS = [1, 3, 0]; // 0 = endless loop
+const MORNING_MANTRAS = [
+  {
+    text: 'कराग्रे वसते लक्ष्मीः करमध्ये सरस्वती। करमूले तु गोविन्दः प्रभाते करदर्शनम्॥',
+    html: 'कराग्रे वसते लक्ष्मीः करमध्ये सरस्वती।<br>करमूले तु गोविन्दः प्रभाते करदर्शनम्॥',
+  },
+  {
+    text: 'समुद्रवसने देवि पर्वतस्तनमण्डले। विष्णुपत्नि नमस्तुभ्यं पादस्पर्शं क्षमस्व मे॥',
+    html: 'समुद्रवसने देवि पर्वतस्तनमण्डले।<br>विष्णुपत्नि नमस्तुभ्यं पादस्पर्शं क्षमस्व मे॥',
+  },
+  {
+    text: 'वक्रतुण्ड महाकाय सूर्यकोटिसमप्रभ। निर्विघ्नं कुरु मे देव सर्वकार्येषु सर्वदा॥',
+    html: 'वक्रतुण्ड महाकाय सूर्यकोटिसमप्रभ।<br>निर्विघ्नं कुरु मे देव सर्वकार्येषु सर्वदा॥',
+  },
+];
+let mindAudioCleanup = null;
+function stopMindAudio() {
+  if (!mindAudioCleanup) return;
+  const fn = mindAudioCleanup;
+  mindAudioCleanup = null;
+  try { fn(); } catch { /* noop */ }
+}
+if (typeof window !== 'undefined') window.addEventListener('hashchange', stopMindAudio);
+
+function audioDockHTML(id, title) {
+  return `
+    <div class="scrip-audio mind-audio mt-10" id="${id}">
+      <div class="scrip-audio-main">
+        <button class="scrip-audio-play mind-play" type="button" aria-label="Listen">${icon('play')}</button>
+        <div class="scrip-audio-copy">
+          <b class="mind-title">${esc(title)}</b>
+          <small class="mind-sub">🔊 Built-in device voice · works offline</small>
+        </div>
+        <button class="scrip-audio-stop mind-stop" type="button" aria-label="Stop" hidden>■</button>
+      </div>
+      <div class="scrip-audio-opts">
+        <button class="chip mind-speed" type="button"></button>
+        <button class="chip mind-repeat" type="button"></button>
+      </div>
+    </div>`;
+}
+
+function wireMindAudio({ root, items, readyTitle, speedKey, repeatKey, defaultRepeat, onItem }) {
+  if (!root || !items.length) return null;
+  let speed = Number(get(speedKey, 0.85));
+  if (!AUDIO_SPEEDS.includes(speed)) speed = 0.85;
+  let repeatVal = Number(get(repeatKey, defaultRepeat));
+  if (!AUDIO_REPEATS.includes(repeatVal)) repeatVal = defaultRepeat;
+
+  const playBtn = root.querySelector('.mind-play');
+  const stopBtn = root.querySelector('.mind-stop');
+  const titleEl = root.querySelector('.mind-title');
+  const subEl = root.querySelector('.mind-sub');
+  const speedBtn = root.querySelector('.mind-speed');
+  const repeatBtn = root.querySelector('.mind-repeat');
+  let state = { playing: false, paused: false, done: false };
+  let curIndex = 0;
+
+  const paintControls = () => {
+    speedBtn.textContent = `⚡ ${speed}×`;
+    repeatBtn.textContent = `🔁 ${repeatVal === 0 ? '∞' : `${repeatVal}×`}`;
+  };
+
+  const paint = () => {
+    const active = state.playing && !state.paused;
+    playBtn.innerHTML = active ? icon('pause') : icon('play');
+    playBtn.classList.toggle('on', active);
+    playBtn.setAttribute('aria-label', active ? 'Pause' : 'Listen');
+    stopBtn.hidden = !state.playing;
+    if (active) {
+      const count = items.length > 1 ? ` · ${curIndex + 1}/${items.length}` : '';
+      titleEl.textContent = `🔊 Playing${count}`;
+    } else if (state.playing && state.paused) {
+      titleEl.textContent = '⏸ Paused';
+    } else if (state.done) {
+      titleEl.textContent = '🙏 Recitation complete';
+    } else {
+      titleEl.textContent = readyTitle;
+    }
+  };
+
+  const speaker = createSpeaker({
+    onItem(it, idx) {
+      curIndex = idx;
+      onItem?.(it, idx);
+      paint();
+    },
+    onState(s) {
+      state = s;
+      if (!s.playing) onItem?.(null, -1);
+      paint();
+    },
+    onDone() {
+      onItem?.(null, -1);
+      paint();
+      toast('🙏 Recitation complete');
+    },
+    onError(kind) {
+      onItem?.(null, -1);
+      paint();
+      toast(kind === 'unsupported'
+        ? 'This browser has no speech voice.'
+        : 'Voice not available — install a Hindi/Nepali text-to-speech voice in device settings.');
+    },
+  });
+
+  const noVoice = () => {
+    if (speechSupported()) return false;
+    toast('This browser has no speech voice.');
+    return true;
+  };
+
+  const startFrom = idx => {
+    if (noVoice()) return;
+    speaker.play(items, {
+      startAt: Math.max(0, idx || 0),
+      rate: speed,
+      repeat: repeatVal === 0 ? Infinity : repeatVal,
+    });
+  };
+
+  playBtn.addEventListener('click', () => {
+    if (noVoice()) return;
+    if (state.playing) {
+      if (state.paused) speaker.resume();
+      else speaker.pause();
+    } else {
+      startFrom(0);
+    }
+    paint();
+  });
+  stopBtn.addEventListener('click', () => speaker.stop());
+
+  speedBtn.addEventListener('click', () => {
+    speed = AUDIO_SPEEDS[(AUDIO_SPEEDS.indexOf(speed) + 1) % AUDIO_SPEEDS.length];
+    set(speedKey, speed);
+    speaker.setRate(speed);
+    paintControls();
+  });
+
+  repeatBtn.addEventListener('click', () => {
+    repeatVal = AUDIO_REPEATS[(AUDIO_REPEATS.indexOf(repeatVal) + 1) % AUDIO_REPEATS.length];
+    set(repeatKey, repeatVal);
+    speaker.setRepeat(repeatVal === 0 ? Infinity : repeatVal);
+    paintControls();
+  });
+
+  paintControls();
+  paint();
+  setTimeout(() => {
+    if (!root.isConnected) return;
+    if (!speechSupported()) {
+      subEl.textContent = '⚠️ Speech is not supported on this browser.';
+    } else if (!indicVoiceAvailable()) {
+      subEl.textContent = '⚠️ No Hindi/Nepali voice found — add one in device settings.';
+    } else {
+      subEl.textContent = `🗣 ${voiceLabel()}`;
+    }
+  }, 350);
+
+  return { startFrom, stop: () => speaker.stop() };
+}
 
 const DEFAULT_MANTRAS = [
   'ॐ गं गणपतये नमः॥',
@@ -150,6 +316,7 @@ function startMeditation(m) {
 }
 
 export function stopSession() {
+  stopMindAudio();
   if (session) { clearInterval(session); session = null; }
   stopAmbient();
   const player = document.querySelector('#med-player');
@@ -320,6 +487,7 @@ function drawSOS(box) {
 
 /* ---------------- Mantra ---------------- */
 function drawMantra(box) {
+  stopMindAudio();
   const done = isMantraDone();
   const prefs = getMalaPrefs();
   const target = prefs.target || 108;
@@ -334,6 +502,13 @@ function drawMantra(box) {
       .mala-bead { width: 30px; height: 30px; border-radius: 50%; border: 2px solid #cbd5e1; background: #f1f5f9; cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 10px; transition: all .15s; }
       .mala-bead.on { background: #4f46e5; border-color: #4f46e5; color: #fff; }
       .mala-bead:active { transform: scale(0.9); }
+      .morning-line { cursor: pointer; border-radius: 18px; padding: 6px 10px; transition: background .2s, box-shadow .2s, transform .15s; -webkit-tap-highlight-color: transparent; }
+      .morning-line:hover { background: rgba(157, 123, 255, .07); }
+      .morning-line:active { transform: scale(.985); }
+      .morning-line.speaking { background: rgba(157, 123, 255, .14); box-shadow: inset 4px 0 0 #7c3aed; }
+      .mala-chosen { text-align: center; font-family: serif; font-size: 20px; font-weight: 700; line-height: 1.65; margin-top: 12px; padding: 8px 10px; border-radius: 16px; cursor: pointer; transition: background .2s, box-shadow .2s; }
+      .mala-chosen.speaking { background: rgba(157, 123, 255, .14); box-shadow: inset 0 -3px 0 #7c3aed; }
+      .mind-audio { margin-top: 12px; }
       .mala-prog-wrap { position: relative; width: 150px; height: 150px; margin: 0 auto; }
       .mala-prog-svg { transform: rotate(-90deg); }
       .mala-prog-text { position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 28px; font-weight: 900; }
@@ -342,19 +517,8 @@ function drawMantra(box) {
     </style>
     <div class="card" style="border-color:rgba(255,154,107,.35)">
       <div class="card-title">Morning Mantra —  दर्शनम्</div>
-      <div class="mantra-sanskrit">
-        कराग्रे वसते लक्ष्मीः करमध्ये सरस्वती।<br>
-        करमूले तु गोविन्दः प्रभाते करदर्शनम्।।
-        </div>
-        <div class="mantra-sanskrit">
-       समुद्रवसने देवि पर्वतस्तनमण्डले।<br>
-       विष्णुपत्नि नमस्तुभ्यं पादस्पर्शं क्षमस्व मे॥
-        </div>
-
-        <div class="mantra-sanskrit">
-        वक्रतुण्ड महाकाय सूर्यकोटिसमप्रभ।<br>
-        निर्विघ्नं कुरु मे देव सर्वकार्येषु सर्वदा॥
-        </div>
+      ${MORNING_MANTRAS.map((m, i) => `<div class="mantra-sanskrit morning-line" data-mi="${i}" title="Tap to listen from here">${m.html}</div>`).join('')}
+      ${audioDockHTML('morning-audio', 'Listen to the morning mantras')}
       <div class="center mt-14">
         <button class="btn ${done ? 'secondary' : 'primary'} wide" id="mantra-done">${done ? 'Marked done today ✅' : 'I chanted this morning'}</button>
       </div>
@@ -377,6 +541,9 @@ function drawMantra(box) {
         <input type="number" class="target-input" id="target-input" value="${target}" min="1" max="100000" step="1">
       </div>
       <div class="small muted mt-4">Target: <b id="target-display">${target}</b> chants</div>
+
+      <div class="mala-chosen" id="mala-chosen" title="Tap to listen to this mantra">${esc(mantraText)}</div>
+      ${audioDockHTML('mala-audio', 'Listen to your chosen mantra')}
 
       <div class="row mt-8" style="gap:8px; align-items:center">
         <input type="text" id="new-mantra" placeholder="Add custom mantra..." class="target-input" style="flex:1">
@@ -415,7 +582,8 @@ function drawMantra(box) {
   const malaCard = box.querySelector('#mala-card');
   if (malaCard) {
     malaCard.addEventListener('click', e => {
-      if (e.target.closest('button') || e.target.closest('select') || e.target.closest('input')) return;
+      if (e.target.closest('button') || e.target.closest('select') || e.target.closest('input') ||
+          e.target.closest('.mind-audio') || e.target.closest('#mala-chosen')) return;
       incrementMala();
     });
   }
@@ -502,6 +670,41 @@ function drawMantra(box) {
       updateMalaUI(prefs.target || 108);
     });
   }
+
+  // ---------- morning mantra & japa mala audio ----------
+  const morningLines = [...box.querySelectorAll('.morning-line')];
+  const morningItems = MORNING_MANTRAS.map((m, i) => ({ text: m.text, lineEl: morningLines[i], idx: i }));
+  const morningAudio = wireMindAudio({
+    root: box.querySelector('#morning-audio'),
+    items: morningItems,
+    readyTitle: 'Listen to the morning mantras',
+    speedKey: 'mindMorningSpeed',
+    repeatKey: 'mindMorningRepeat',
+    defaultRepeat: 1,
+    onItem(it) {
+      morningLines.forEach((el, i) => el.classList.toggle('speaking', !!it && i === it.idx));
+    },
+  });
+  morningLines.forEach(el => el.addEventListener('click', () => {
+    morningAudio?.startFrom(Number(el.dataset.mi) || 0);
+  }));
+
+  const malaChosen = box.querySelector('#mala-chosen');
+  const malaAudio = wireMindAudio({
+    root: box.querySelector('#mala-audio'),
+    items: [{ text: mantraText }],
+    readyTitle: 'Listen to your chosen mantra',
+    speedKey: 'mindMalaSpeed',
+    repeatKey: 'mindMalaRepeat',
+    defaultRepeat: 0,
+    onItem(it) { malaChosen?.classList.toggle('speaking', !!it); },
+  });
+  malaChosen?.addEventListener('click', () => malaAudio?.startFrom(0));
+
+  mindAudioCleanup = () => {
+    morningAudio?.stop();
+    malaAudio?.stop();
+  };
 }
 
 function incrementMala() {
