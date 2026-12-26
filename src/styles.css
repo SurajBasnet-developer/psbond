@@ -649,6 +649,16 @@ a { color: inherit; text-decoration: none; }
 .book-info h3 { font-size: 15.5px; font-weight: 800; line-height: 1.25; }
 .book-tagline { font-size: 12.5px; color: var(--muted); margin-top: 3px; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .book-saved { font-size: 14px; flex: none; }
+.book-listen {
+  display: inline-flex; align-items: center; gap: 5px; flex: none;
+  padding: 6px 11px; border-radius: 999px; line-height: 1;
+  background: rgba(249, 215, 126, .12); border: 1px solid rgba(249, 215, 126, .35);
+  color: #f9d77e; font-size: 11px; font-weight: 800; letter-spacing: .2px;
+  transition: transform .15s ease, background .2s;
+}
+[data-theme="light"] .book-listen { color: #92610a; background: rgba(217, 119, 6, .1); border-color: rgba(217, 119, 6, .28); }
+.book-listen:active { transform: scale(.94); }
+.book-listen svg { width: 11px; height: 11px; }
 .book-modal-head {
   display: flex; align-items: flex-end; justify-content: space-between;
   margin: 0 -20px 16px; padding: 22px 20px 16px; border-radius: 0;
@@ -675,7 +685,7 @@ a { color: inherit; text-decoration: none; }
 
 /* ============ Hindu Books (scripture reader) ============ */
 .scrip-body {
-  max-height: 58vh; overflow-y: auto; overscroll-behavior: contain;
+  max-height: 52vh; overflow-y: auto; overscroll-behavior: contain;
   padding-right: 4px; line-height: 1.6;
 }
 .scrip-sec { padding: 16px 0 12px; border-bottom: 1px dashed var(--border); }
@@ -684,12 +694,58 @@ a { color: inherit; text-decoration: none; }
   font-weight: 800; font-size: 15.5px; line-height: 1.35; margin-bottom: 8px;
   color: var(--accent-2);
 }
+.scrip-line {
+  padding: 6px 9px; margin: 2px -9px; border-radius: 12px;
+  cursor: pointer; transition: background .2s ease, box-shadow .2s ease;
+  -webkit-tap-highlight-color: transparent;
+}
+.scrip-line:hover { background: var(--surface); }
+.scrip-line.scrip-speaking {
+  background: linear-gradient(90deg, rgba(249, 215, 126, .16), rgba(249, 215, 126, .02));
+  box-shadow: inset 3px 0 0 #f9d77e;
+}
 .scrip-sa {
   font-size: 1.12em; line-height: 1.85; letter-spacing: .15px;
   color: var(--text); margin-top: 10px;
 }
+.scrip-line .scrip-sa { margin-top: 4px; }
+.scrip-line .scrip-sa:first-child { margin-top: 0; }
 .scrip-en { font-size: .94em; color: var(--muted); line-height: 1.7; margin-top: 5px; }
+.scrip-line .scrip-en { margin-top: 4px; }
 .scrip-body em { color: var(--muted); }
+
+/* Recitation dock */
+.scrip-audio {
+  padding: 12px; border-radius: 18px;
+  background: linear-gradient(135deg, rgba(249, 215, 126, .11), rgba(255, 94, 125, .07));
+  border: 1px solid rgba(249, 215, 126, .28);
+}
+[data-theme="light"] .scrip-audio { background: linear-gradient(135deg, rgba(217, 119, 6, .08), rgba(255, 94, 125, .05)); border-color: rgba(217, 119, 6, .22); }
+.scrip-audio-main { display: flex; align-items: center; gap: 11px; }
+.scrip-audio-play {
+  flex: none; width: 42px; height: 42px; border-radius: 50%;
+  display: grid; place-items: center; background: var(--grad); color: #1a0b10;
+  box-shadow: 0 6px 18px rgba(255, 94, 125, .28);
+  transition: transform .15s ease;
+}
+.scrip-audio-play:active { transform: scale(.93); }
+.scrip-audio-play svg { width: 20px; height: 20px; }
+.scrip-audio-play.on { animation: scripPulse 1.7s ease-in-out infinite; }
+@keyframes scripPulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(255, 94, 125, .35), 0 6px 18px rgba(255, 94, 125, .28); }
+  50% { box-shadow: 0 0 0 7px rgba(255, 94, 125, 0), 0 6px 18px rgba(255, 94, 125, .28); }
+}
+.scrip-audio-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.scrip-audio-copy b { font-size: 13.5px; line-height: 1.3; }
+.scrip-audio-copy small { font-size: 11px; color: var(--muted); line-height: 1.35; }
+.scrip-audio-stop {
+  flex: none; width: 32px; height: 32px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 11px; line-height: 1;
+  background: var(--surface-2); border: 1px solid var(--border); color: var(--muted);
+}
+.scrip-audio-opts { display: flex; flex-wrap: wrap; gap: 7px; margin-top: 10px; }
+.scrip-audio-opts .chip { font-size: 11.5px; padding: 7px 11px; }
+#scrip-voice { line-height: 1.4; }
 
 /* ============ Meditation melodies ============ */
 .melody-hero {
