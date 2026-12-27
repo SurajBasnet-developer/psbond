@@ -1,0 +1,910 @@
+// Nepali Typing — 76-lesson trainer, romanized → Unicode converter, timed speed test & tutorials.
+import '../typing.css';
+import { icon, esc, toast, haptic } from '../ui/dom.js';
+import { t } from '../i18n.js';
+import { get, set, addXP } from '../modules/storage.js';
+import {
+  transliterate, normalizeAnswer, isCorrect,
+  VOWEL_TABLE, MATRA_TABLE, CONSONANT_TABLE,
+} from '../modules/nepaliTyping.js';
+import { TYPING_MODULES, TYPING_LESSONS, TYPING_TUTORIALS } from '../data/typingLessons.js';
+
+const PROGRESS_KEY = 'typingProgress';
+
+function loadProgress() {
+  const raw = get(PROGRESS_KEY, {});
+  return {
+    lessons: raw && typeof raw.lessons === 'object' && raw.lessons ? raw.lessons : {},
+    sessions: Number(raw?.sessions) || 0,
+    bestWpm: Number(raw?.bestWpm) || 0,
+    bestAccuracy: Number(raw?.bestAccuracy) || 0,
+    totalCorrect: Number(raw?.totalCorrect) || 0,
+    totalWrong: Number(raw?.totalWrong) || 0,
+  };
+}
+
+const MODULE_BY_ID = Object.fromEntries(TYPING_MODULES.map(m => [m.id, m]));
+const LESSON_INDEX = new Map(TYPING_LESSONS.map((l, i) => [l.id, i]));
+const ALL_ITEMS = TYPING_LESSONS.flatMap(l => l.items);
+const fmtPct = v => `${Math.round(v)}%`;
+const fmtWpm = v => String(Math.round(v || 0));
+const fmtClock = ms => {
+  const s = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(s / 60);
+  return `${m}:${String(s % 60).padStart(2, '0')}`;
+};
+const fmtSecs = sec => sec < 60 ? `${Math.round(sec)}s` : `${Math.floor(sec / 60)}m ${Math.round(sec % 60)}s`;
+const escAttr = s => esc(s).replace(/`/g, '&#96;');
+
+function shuffle(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+
+function copyText(text) {
+  if (navigator.clipboard?.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => legacyCopy(text));
+  }
+  return Promise.resolve(legacyCopy(text));
+}
+function legacyCopy(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand('copy'); } catch { /* noop */ }
+  ta.remove();
+}
+
+export function render(view) {
+  const progress = loadProgress();
+
+  const state = {
+    tab: 'lessons',
+    module: 'all',
+    query: '',
+    practice: null,      // active lesson session
+    speed: null,         // active / finished speed test
+    speedDuration: 60,
+  };
+
+  let lessonTick = null;
+  let advanceTimer = null;
+  let speedTick = null;
+
+  view.innerHTML = `
+    <div class="nt-wrap">
+      <div class="header">
+        <div class="brand">${icon('keyboard')} ${esc(t('Nepali Typing'))}</div>
+        <span class="nt-roman-pill">${esc(t('Romanized → Unicode'))}</span>
+      </div>
+
+      <section class="nt-hero">
+        <div class="nt-hero-deco">क</div>
+        <div class="nt-hero-title">नेपाली टाइपिङ अभ्यास</div>
+        <div class="nt-hero-sub">${esc(t('Type romanized Nepali and watch it turn into Unicode — {0} guided lessons from letters to sentences.', TYPING_LESSONS.length))}</div>
+        <div class="nt-hero-stats">
+          <div><b id="nt-stat-lessons">0/${TYPING_LESSONS.length}</b><span>${esc(t('Lessons done'))}</span></div>
+          <div><b id="nt-stat-sessions">0</b><span>${esc(t('Sessions'))}</span></div>
+          <div><b id="nt-stat-wpm">—</b><span>${esc(t('Best WPM'))}</span></div>
+        </div>
+      </section>
+
+      <div class="nt-tabs" id="nt-tabs" role="tablist">
+        <button type="button" data-tab="lessons" class="nt-tab">${esc(t('Lessons'))}</button>
+        <button type="button" data-tab="convert" class="nt-tab">${esc(t('Type & Convert'))}</button>
+        <button type="button" data-tab="speed" class="nt-tab">${esc(t('Speed Test'))}</button>
+        <button type="button" data-tab="tutorial" class="nt-tab">${esc(t('Tutorial'))}</button>
+      </div>
+
+      <div id="nt-body"></div>
+    </div>
+  `;
+
+  const $ = sel => view.querySelector(sel);
+  const body = $('#nt-body');
+
+  function saveProgress() { set(PROGRESS_KEY, progress); }
+
+  function paintHeroStats() {
+    const done = Object.values(progress.lessons).filter(r => r?.done).length;
+    const l = $('#nt-stat-lessons');
+    if (l) l.textContent = `${done}/${TYPING_LESSONS.length}`;
+    const s = $('#nt-stat-sessions');
+    if (s) s.textContent = String(progress.sessions || 0);
+    const w = $('#nt-stat-wpm');
+    if (w) w.textContent = progress.bestWpm ? String(progress.bestWpm) : '—';
+  }
+
+  function paintTabs() {
+    view.querySelectorAll('.nt-tab').forEach(b => {
+      const on = b.dataset.tab === state.tab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+  }
+
+  function teardown() {
+    clearInterval(lessonTick); lessonTick = null;
+    clearTimeout(advanceTimer); advanceTimer = null;
+    clearInterval(speedTick); speedTick = null;
+    if (state.speed) state.speed.running = false;
+  }
+
+  function switchTab(tab) {
+    if (tab === state.tab && !state.practice) { /* still re-render */ }
+    teardown();
+    state.tab = tab;
+    state.practice = null;
+    if (tab !== 'speed') state.speed = null;
+    paintTabs();
+    paintBody();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  $('#nt-tabs').addEventListener('click', e => {
+    const b = e.target.closest('[data-tab]');
+    if (!b) return;
+    switchTab(b.dataset.tab);
+  });
+
+  // =====================================================================
+  // LESSONS LIST
+  // =====================================================================
+  function lessonCardHTML(l) {
+    const mod = MODULE_BY_ID[l.module];
+    const rec = progress.lessons[l.id];
+    const done = !!rec?.done;
+    return `
+      <button type="button" class="nt-lesson-card ${done ? 'done' : ''}" data-lesson="${escAttr(l.id)}">
+        <span class="nt-lesson-emoji" style="background:${mod.color}22;border-color:${mod.color}55">${mod.emoji}</span>
+        <span class="nt-lesson-info">
+          <span class="nt-lesson-top">
+            <span class="nt-lesson-mod" style="color:${mod.color}">${esc(mod.name)} · ${esc(mod.nameNe)}</span>
+            ${done ? `<span class="nt-done-pill">✓ ${esc(t('Done'))}${rec.bestAccuracy ? ` · ${fmtPct(rec.bestAccuracy)}` : ''}</span>` : ''}
+          </span>
+          <b class="nt-lesson-title">${esc(l.title)} <span>${esc(l.titleNe)}</span></b>
+          <small class="nt-lesson-meta">${esc(t('{0} items', l.items.length))}</small>
+          <span class="nt-lesson-desc">${esc(l.desc)}</span>
+        </span>
+        <span class="nt-lesson-go">${icon('chev')}</span>
+      </button>`;
+  }
+
+  function paintLessonCards() {
+    const host = $('#nt-lesson-list');
+    if (!host) return;
+    const q = state.query.trim().toLowerCase();
+    const list = TYPING_LESSONS.filter(l => {
+      if (state.module !== 'all' && l.module !== state.module) return false;
+      if (!q) return true;
+      const mod = MODULE_BY_ID[l.module];
+      return `${l.title} ${l.titleNe} ${l.desc} ${mod?.name || ''} ${mod?.nameNe || ''}`.toLowerCase().includes(q);
+    });
+    if (!list.length) {
+      host.innerHTML = `<div class="nt-empty"><div class="nt-empty-ico">🔍</div><b>${esc(t('No lessons match'))}</b><small>${esc(t('Try another word or pick a different module.'))}</small></div>`;
+      return;
+    }
+    host.innerHTML = list.map(lessonCardHTML).join('');
+  }
+
+  function renderLessonList() {
+    paintTabs();
+    const mods = [{ id: 'all', emoji: '✨', name: t('All'), nameNe: t('All'), color: '#ff9a6b' }, ...TYPING_MODULES];
+    body.innerHTML = `
+      <div class="nt-toolbar">
+        <div class="nt-mod-chips" id="nt-mod-chips">
+          ${mods.map(m => {
+            const count = m.id === 'all' ? TYPING_LESSONS.length : TYPING_LESSONS.filter(l => l.module === m.id).length;
+            return `<button type="button" class="nt-mod-chip ${state.module === m.id ? 'on' : ''}" data-mod="${escAttr(m.id)}">${m.emoji} ${esc(m.name)}${m.id !== 'all' ? ` <small>${count}</small>` : ''}</button>`;
+          }).join('')}
+        </div>
+        <div class="nt-search">
+          ${icon('search')}
+          <input id="nt-search" type="search" placeholder="${escAttr(t('Search lessons…'))}" value="${escAttr(state.query)}" autocomplete="off">
+        </div>
+      </div>
+      <div class="nt-lesson-list" id="nt-lesson-list"></div>
+    `;
+    paintLessonCards();
+
+    $('#nt-mod-chips').addEventListener('click', e => {
+      const b = e.target.closest('[data-mod]');
+      if (!b) return;
+      state.module = b.dataset.mod;
+      renderLessonList();
+    });
+    const search = $('#nt-search');
+    search.addEventListener('input', () => {
+      state.query = search.value;
+      paintLessonCards();
+    });
+    $('#nt-lesson-list').addEventListener('click', e => {
+      const card = e.target.closest('[data-lesson]');
+      if (!card) return;
+      startLesson(card.dataset.lesson);
+    });
+  }
+
+  // =====================================================================
+  // LESSON PRACTICE
+  // =====================================================================
+  function startLesson(id) {
+    teardown();
+    const lesson = TYPING_LESSONS.find(l => l.id === id);
+    if (!lesson) return;
+    state.tab = 'lessons';
+    state.practice = {
+      lesson,
+      index: 0,
+      correct: 0,
+      wrong: 0,
+      chars: 0,
+      startedAt: Date.now(),
+      locked: false,
+      done: false,
+      hint: true,
+      result: null,
+    };
+    paintTabs();
+    renderPractice();
+    lessonTick = setInterval(paintPracticeLive, 500);
+  }
+
+  function practiceLiveNumbers(session) {
+    const elapsed = Math.max(1, (Date.now() - session.startedAt) / 1000);
+    const attempts = session.correct + session.wrong;
+    const accuracy = attempts ? (session.correct / attempts) * 100 : 100;
+    const wpm = session.chars ? (session.chars / 5) / (elapsed / 60) : 0;
+    return { elapsed, accuracy, wpm };
+  }
+
+  function paintPracticeLive() {
+    const s = state.practice;
+    if (!s || s.done) return;
+    const { elapsed, accuracy, wpm } = practiceLiveNumbers(s);
+    const acc = $('#nt-acc'); if (acc) acc.textContent = fmtPct(accuracy);
+    const w = $('#nt-wpm'); if (w) w.textContent = fmtWpm(wpm);
+    const tm = $('#nt-time'); if (tm) tm.textContent = fmtSecs(elapsed);
+  }
+
+  function setPracticeFeedback(kind, html) {
+    const fb = $('#nt-feedback');
+    if (!fb) return;
+    fb.className = `nt-feedback ${kind || ''}`;
+    fb.innerHTML = html || '';
+  }
+
+  function paintPracticeItem() {
+    const s = state.practice;
+    if (!s || s.done) return;
+    const item = s.lesson.items[s.index];
+    const total = s.lesson.items.length;
+    const target = $('#nt-target');
+    if (target) {
+      target.textContent = item.ne;
+      target.classList.toggle('long', item.ne.length > 18);
+      target.classList.remove('pop');
+      void target.offsetWidth;
+      target.classList.add('pop');
+    }
+    const hint = $('#nt-hint');
+    if (hint) hint.textContent = item.roman;
+    const hintRow = $('#nt-hint-row');
+    if (hintRow) hintRow.hidden = !s.hint;
+    const hintBtn = $('#nt-hint-toggle');
+    if (hintBtn) hintBtn.textContent = s.hint ? t('Hide hint') : t('Show hint');
+    const count = $('#nt-item-count');
+    if (count) count.textContent = t('{0} / {1}', s.index + 1, total);
+    const bar = $('#nt-progress-bar');
+    if (bar) bar.style.width = `${(s.index / total) * 100}%`;
+    const input = $('#nt-input');
+    if (input) { input.value = ''; input.classList.remove('bad'); }
+    const prev = $('#nt-preview');
+    if (prev) prev.textContent = '';
+    setPracticeFeedback('', '');
+    paintPracticeLive();
+  }
+
+  function renderPractice() {
+    const s = state.practice;
+    if (!s) { renderLessonList(); return; }
+    paintTabs();
+    if (s.result) { renderLessonResult(); return; }
+    const lesson = s.lesson;
+    const mod = MODULE_BY_ID[lesson.module];
+    const total = lesson.items.length;
+    body.innerHTML = `
+      <div class="nt-practice">
+        <div class="nt-practice-top">
+          <button type="button" class="btn ghost nt-back" id="nt-back">← ${esc(t('All lessons'))}</button>
+          <span class="nt-practice-count" id="nt-item-count">${esc(t('{0} / {1}', s.index + 1, total))}</span>
+        </div>
+        <div class="nt-practice-head">
+          <span class="nt-mod-line" style="color:${mod.color}">${mod.emoji} ${esc(mod.name)} · ${esc(mod.nameNe)}</span>
+          <h2>${esc(lesson.title)} <span>${esc(lesson.titleNe)}</span></h2>
+          <p>${esc(lesson.desc)}</p>
+        </div>
+        <div class="nt-progress"><i id="nt-progress-bar" style="width:${(s.index / total) * 100}%"></i></div>
+
+        <div class="nt-stage">
+          <div class="nt-target-label">${esc(t('Type this in romanized Nepali'))}</div>
+          <div class="nt-target" id="nt-target" aria-live="polite"></div>
+
+          <div class="nt-hint-row" id="nt-hint-row">
+            <span class="nt-hint-label">${esc(t('Hint'))}</span>
+            <code id="nt-hint"></code>
+            <button type="button" class="nt-hint-toggle" id="nt-hint-toggle">${esc(t('Hide hint'))}</button>
+          </div>
+
+          <input id="nt-input" class="nt-input" type="text" inputmode="text" enterkeyhint="done"
+            autocomplete="off" autocapitalize="off" spellcheck="false"
+            placeholder="${escAttr(t('Type romanized Nepali here…'))}" aria-label="${escAttr(t('Type romanized Nepali'))}">
+
+          <div class="nt-preview"><span>${esc(t('Unicode preview'))}</span><b id="nt-preview"></b></div>
+          <div class="nt-feedback" id="nt-feedback" aria-live="polite"></div>
+
+          <div class="nt-actions">
+            <button type="button" class="btn primary" id="nt-check">${esc(t('Check'))} ⏎</button>
+            <button type="button" class="btn ghost" id="nt-restart">${esc(t('Restart'))}</button>
+          </div>
+        </div>
+
+        <div class="nt-live-stats">
+          <span>${esc(t('Accuracy'))} <b id="nt-acc">100%</b></span>
+          <span>${esc(t('WPM'))} <b id="nt-wpm">0</b></span>
+          <span>${esc(t('Time'))} <b id="nt-time">0s</b></span>
+        </div>
+      </div>
+    `;
+
+    paintPracticeItem();
+    const input = $('#nt-input');
+    input.addEventListener('input', () => {
+      const prev = $('#nt-preview');
+      if (prev) prev.textContent = transliterate(input.value);
+      input.classList.remove('bad');
+      setPracticeFeedback('', '');
+    });
+    input.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); checkPractice(); }
+    });
+    $('#nt-check').addEventListener('click', checkPractice);
+    $('#nt-restart').addEventListener('click', () => startLesson(lesson.id));
+    $('#nt-back').addEventListener('click', () => { teardown(); state.practice = null; renderLessonList(); });
+    $('#nt-hint-toggle').addEventListener('click', () => {
+      s.hint = !s.hint;
+      const row = $('#nt-hint-row');
+      if (row) row.hidden = !s.hint;
+      $('#nt-hint-toggle').textContent = s.hint ? t('Hide hint') : t('Show hint');
+      $('#nt-input')?.focus();
+    });
+    requestAnimationFrame(() => input.focus());
+  }
+
+  function checkPractice() {
+    const s = state.practice;
+    if (!s || s.done || s.locked) return;
+    const input = $('#nt-input');
+    if (!input) return;
+    const raw = input.value;
+    if (!raw.trim()) {
+      input.focus();
+      return;
+    }
+    const item = s.lesson.items[s.index];
+    const got = transliterate(raw);
+    if (isCorrect(raw, item.ne)) {
+      s.correct += 1;
+      s.chars += item.ne.length;
+      haptic(10);
+      setPracticeFeedback('ok', `✓ ${esc(t('Correct!'))}`);
+      input.value = '';
+      const prev = $('#nt-preview');
+      if (prev) prev.textContent = '';
+      paintPracticeLive();
+      const next = s.index + 1;
+      const total = s.lesson.items.length;
+      const bar = $('#nt-progress-bar');
+      if (bar) bar.style.width = `${(next / total) * 100}%`;
+      if (next >= total) {
+        s.index = next;
+        finishLesson();
+        return;
+      }
+      s.locked = true;
+      clearTimeout(advanceTimer);
+      advanceTimer = setTimeout(() => {
+        if (!state.practice || state.practice !== s || s.done) return;
+        s.index = next;
+        s.locked = false;
+        paintPracticeItem();
+        $('#nt-input')?.focus();
+      }, 240);
+    } else {
+      s.wrong += 1;
+      haptic(22);
+      input.classList.add('bad');
+      setPracticeFeedback('bad', `✕ ${esc(t('Not yet'))} — ${esc(t('you typed'))}: <b>${esc(got || '—')}</b>`);
+      input.select();
+      paintPracticeLive();
+    }
+  }
+
+  function finishLesson() {
+    const s = state.practice;
+    if (!s || s.done) return;
+    s.done = true;
+    clearInterval(lessonTick); lessonTick = null;
+    clearTimeout(advanceTimer); advanceTimer = null;
+
+    const total = s.lesson.items.length;
+    const elapsed = Math.max(1, (Date.now() - s.startedAt) / 1000);
+    const attempts = s.correct + s.wrong;
+    const accuracy = attempts ? Math.round((s.correct / attempts) * 100) : 100;
+    const wpm = Math.round((s.chars / 5) / (elapsed / 60));
+
+    const prev = progress.lessons[s.lesson.id] || {};
+    const firstTime = !prev.done;
+    progress.lessons[s.lesson.id] = {
+      done: true,
+      attempts: (prev.attempts || 0) + 1,
+      bestAccuracy: Math.max(prev.bestAccuracy || 0, accuracy),
+      bestWpm: Math.max(prev.bestWpm || 0, wpm),
+      bestTime: prev.bestTime ? Math.min(prev.bestTime, elapsed) : Math.round(elapsed),
+      lastAt: Date.now(),
+    };
+    progress.sessions = (progress.sessions || 0) + 1;
+    progress.totalCorrect = (progress.totalCorrect || 0) + s.correct;
+    progress.totalWrong = (progress.totalWrong || 0) + s.wrong;
+    if (wpm > (progress.bestWpm || 0)) progress.bestWpm = wpm;
+    if (accuracy > (progress.bestAccuracy || 0)) progress.bestAccuracy = accuracy;
+    saveProgress();
+    let xp = 0;
+    if (firstTime) { xp = 8; addXP(xp); }
+
+    const prevBestWpm = prev.bestWpm || 0;
+    s.result = {
+      total,
+      accuracy,
+      wpm,
+      timeSec: elapsed,
+      wrong: s.wrong,
+      xp,
+      newBest: wpm > prevBestWpm && prevBestWpm > 0,
+    };
+    paintHeroStats();
+    renderLessonResult();
+    if (xp) toast(esc(t('Lesson complete! +{0} XP', xp)));
+  }
+
+  function renderLessonResult() {
+    const s = state.practice;
+    if (!s?.result) return;
+    const r = s.result;
+    const lesson = s.lesson;
+    const idx = LESSON_INDEX.get(lesson.id);
+    const nextLesson = idx >= 0 && idx < TYPING_LESSONS.length - 1 ? TYPING_LESSONS[idx + 1] : null;
+    const rec = progress.lessons[lesson.id];
+    body.innerHTML = `
+      <div class="nt-result-card card">
+        <div class="nt-result-emoji">🎉</div>
+        <h2>${esc(t('Lesson complete!'))}</h2>
+        <p class="nt-result-sub">${esc(lesson.title)} · ${esc(lesson.titleNe)}</p>
+        <div class="nt-result-grid">
+          <div><span>${esc(t('Accuracy'))}</span><b>${r.accuracy}%</b></div>
+          <div><span>${esc(t('WPM'))}</span><b>${r.wpm}</b></div>
+          <div><span>${esc(t('Time'))}</span><b>${fmtSecs(r.timeSec)}</b></div>
+          <div><span>${esc(t('Mistakes'))}</span><b>${r.wrong}</b></div>
+        </div>
+        ${r.newBest ? `<div class="nt-new-best">🚀 ${esc(t('New best speed for this lesson!'))}</div>` : ''}
+        ${r.xp ? `<div class="nt-xp-gain">+${r.xp} XP</div>` : ''}
+        ${rec ? `<div class="nt-result-best">${esc(t('Best: {0}% accuracy · {1} WPM', Math.round(rec.bestAccuracy || 0), Math.round(rec.bestWpm || 0)))}</div>` : ''}
+        <div class="nt-result-actions">
+          ${nextLesson ? `<button type="button" class="btn primary" id="nt-next">${esc(t('Next lesson'))} →</button>` : ''}
+          <button type="button" class="btn ${nextLesson ? 'ghost' : 'primary'}" id="nt-again">${esc(t('Practice again'))}</button>
+          <button type="button" class="btn ghost" id="nt-all">${esc(t('All lessons'))}</button>
+        </div>
+      </div>
+    `;
+    $('#nt-again')?.addEventListener('click', () => startLesson(lesson.id));
+    $('#nt-all')?.addEventListener('click', () => { teardown(); state.practice = null; renderLessonList(); });
+    $('#nt-next')?.addEventListener('click', () => startLesson(nextLesson.id));
+    $('#nt-all')?.focus();
+  }
+
+  // =====================================================================
+  // TYPE & CONVERT SANDBOX
+  // =====================================================================
+  function renderConvert() {
+    paintTabs();
+    const samples = [
+      ['नमस्ते', 'namaste'], ['नेपाल', 'nepaal'], ['धन्यवाद', 'dhanyavaad'],
+      ['मेरो नाम राम हो।', 'mero naam raam ho.'], ['तपाईंलाई कस्तो छ?', 'tapaaiiMlaaii kasto chha?'],
+    ];
+    body.innerHTML = `
+      <div class="card nt-convert-card">
+        <div class="nt-convert-head">
+          <div>
+            <h3>${esc(t('Type & Convert'))}</h3>
+            <p>${esc(t('Type in romanized Nepali and copy the Unicode output. Works offline.'))}</p>
+          </div>
+        </div>
+        <label class="nt-field-label" for="nt-conv-in">${esc(t('Romanized input'))}</label>
+        <textarea id="nt-conv-in" class="nt-conv-in" rows="4" spellcheck="false" autocomplete="off"
+          placeholder="${escAttr(t('e.g. namaste nepaal'))}"></textarea>
+        <div class="nt-conv-out-head">
+          <span>${esc(t('Unicode output'))}</span>
+          <div class="nt-conv-actions">
+            <button type="button" class="btn ghost nt-mini-btn" id="nt-conv-copy">${esc(t('Copy'))}</button>
+            <button type="button" class="btn ghost nt-mini-btn" id="nt-conv-clear">${esc(t('Clear'))}</button>
+          </div>
+        </div>
+        <div class="nt-conv-out" id="nt-conv-out" aria-live="polite"></div>
+        <div class="nt-samples">
+          <span class="small muted">${esc(t('Try a sample'))}</span>
+          <div class="nt-sample-row">
+            ${samples.map(([ne, ro]) => `<button type="button" class="nt-sample" data-sample="${escAttr(ro)}">${esc(ne)} <small>${esc(ro)}</small></button>`).join('')}
+          </div>
+        </div>
+        <div class="nt-conv-note">${esc(t('Rules: aa=आ/ा · ii=ई/ी · uu=ऊ/ू · M=ं · ~=ँ · H=ः · +=् · digits 0–9 become ०–९ · . becomes ।'))}</div>
+      </div>
+    `;
+    const input = $('#nt-conv-in');
+    const out = $('#nt-conv-out');
+    const paint = () => {
+      const val = transliterate(input.value);
+      out.textContent = val;
+      out.classList.toggle('empty', !val);
+      if (!val) out.textContent = t('Unicode output appears here…');
+    };
+    paint();
+    input.addEventListener('input', paint);
+    $('#nt-conv-clear').addEventListener('click', () => { input.value = ''; paint(); input.focus(); });
+    $('#nt-conv-copy').addEventListener('click', () => {
+      const val = transliterate(input.value);
+      if (!val) return;
+      copyText(val).then(() => toast(esc(t('Copied to clipboard ✨'))));
+    });
+    body.querySelectorAll('[data-sample]').forEach(b => b.addEventListener('click', () => {
+      input.value = b.dataset.sample;
+      paint();
+      input.focus();
+    }));
+  }
+
+  // =====================================================================
+  // SPEED TEST
+  // =====================================================================
+  function ensurePool(pool) {
+    if (!pool || !pool.length) return shuffle(ALL_ITEMS);
+    return pool;
+  }
+
+  function startSpeedTest(duration) {
+    teardown();
+    state.tab = 'speed';
+    state.speedDuration = duration;
+    state.speed = {
+      duration,
+      pool: shuffle(ALL_ITEMS),
+      index: 0,
+      correct: 0,
+      wrong: 0,
+      chars: 0,
+      startedAt: Date.now(),
+      endsAt: Date.now() + duration * 1000,
+      running: true,
+      finished: false,
+      hint: false,
+      result: null,
+    };
+    paintTabs();
+    renderSpeed();
+    speedTick = setInterval(() => {
+      const sp = state.speed;
+      if (!sp || !sp.running) return;
+      if (Date.now() >= sp.endsAt) { finishSpeedTest(); return; }
+      paintSpeedLive();
+    }, 200);
+    requestAnimationFrame(() => $('#nt-speed-input')?.focus());
+  }
+
+  function speedLiveNumbers(sp) {
+    const now = Math.min(Date.now(), sp.endsAt);
+    const elapsed = Math.max(1, (now - sp.startedAt) / 1000);
+    const attempts = sp.correct + sp.wrong;
+    const accuracy = attempts ? (sp.correct / attempts) * 100 : 100;
+    const wpm = sp.chars ? (sp.chars / 5) / (elapsed / 60) : 0;
+    return { elapsed, accuracy, wpm };
+  }
+
+  function paintSpeedLive() {
+    const sp = state.speed;
+    if (!sp || !sp.running) return;
+    const left = $('#nt-speed-left');
+    if (left) left.textContent = fmtClock(sp.endsAt - Date.now());
+    const { elapsed, accuracy, wpm } = speedLiveNumbers(sp);
+    const acc = $('#nt-speed-acc'); if (acc) acc.textContent = fmtPct(accuracy);
+    const w = $('#nt-speed-wpm'); if (w) w.textContent = fmtWpm(wpm);
+    const c = $('#nt-speed-correct'); if (c) c.textContent = String(sp.correct);
+    const bar = $('#nt-speed-bar');
+    if (bar) bar.style.width = `${Math.min(100, (elapsed / sp.duration) * 100)}%`;
+  }
+
+  function paintSpeedItem() {
+    const sp = state.speed;
+    if (!sp || !sp.running) return;
+    const item = sp.pool[sp.index % sp.pool.length];
+    const target = $('#nt-speed-target');
+    if (target) {
+      target.textContent = item.ne;
+      target.classList.toggle('long', item.ne.length > 18);
+      target.classList.remove('pop');
+      void target.offsetWidth;
+      target.classList.add('pop');
+    }
+    const hint = $('#nt-speed-hint');
+    if (hint) hint.textContent = item.roman;
+    const hintRow = $('#nt-speed-hint-row');
+    if (hintRow) hintRow.hidden = !sp.hint;
+    const hintBtn = $('#nt-speed-hint-toggle');
+    if (hintBtn) hintBtn.textContent = sp.hint ? t('Hide hint') : t('Show hint');
+    const input = $('#nt-speed-input');
+    if (input) { input.value = ''; input.classList.remove('bad'); }
+    const prev = $('#nt-speed-preview');
+    if (prev) prev.textContent = '';
+    const fb = $('#nt-speed-feedback');
+    if (fb) { fb.className = 'nt-feedback'; fb.innerHTML = ''; }
+    paintSpeedLive();
+  }
+
+  function renderSpeed() {
+    paintTabs();
+    const sp = state.speed;
+
+    if (sp && sp.running) {
+      body.innerHTML = `
+        <div class="nt-speed-active">
+          <div class="nt-speed-top">
+            <div class="nt-speed-timer"><span>${esc(t('Time left'))}</span><b id="nt-speed-left">${fmtClock(sp.endsAt - Date.now())}</b></div>
+            <button type="button" class="btn ghost nt-mini-btn" id="nt-speed-stop">${esc(t('End test'))}</button>
+          </div>
+          <div class="nt-progress"><i id="nt-speed-bar" style="width:0%"></i></div>
+          <div class="nt-stage">
+            <div class="nt-target-label">${esc(t('Type this in romanized Nepali — Enter checks & advances'))}</div>
+            <div class="nt-target nt-target-sm" id="nt-speed-target" aria-live="polite"></div>
+            <div class="nt-hint-row" id="nt-speed-hint-row" hidden>
+              <span class="nt-hint-label">${esc(t('Hint'))}</span>
+              <code id="nt-speed-hint"></code>
+            </div>
+            <button type="button" class="nt-hint-toggle nt-hint-solo" id="nt-speed-hint-toggle">${esc(t('Show hint'))}</button>
+            <input id="nt-speed-input" class="nt-input" type="text" enterkeyhint="done"
+              autocomplete="off" autocapitalize="off" spellcheck="false"
+              placeholder="${escAttr(t('Type romanized Nepali here…'))}" aria-label="${escAttr(t('Type romanized Nepali'))}">
+            <div class="nt-preview"><span>${esc(t('Unicode preview'))}</span><b id="nt-speed-preview"></b></div>
+            <div class="nt-feedback" id="nt-speed-feedback" aria-live="polite"></div>
+          </div>
+          <div class="nt-live-stats">
+            <span>${esc(t('Correct'))} <b id="nt-speed-correct">0</b></span>
+            <span>${esc(t('Accuracy'))} <b id="nt-speed-acc">100%</b></span>
+            <span>${esc(t('WPM'))} <b id="nt-speed-wpm">0</b></span>
+          </div>
+        </div>
+      `;
+      paintSpeedItem();
+      const input = $('#nt-speed-input');
+      input.addEventListener('input', () => {
+        const prev = $('#nt-speed-preview');
+        if (prev) prev.textContent = transliterate(input.value);
+        input.classList.remove('bad');
+        const fb = $('#nt-speed-feedback');
+        if (fb) { fb.className = 'nt-feedback'; fb.innerHTML = ''; }
+      });
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); submitSpeed(); }
+      });
+      $('#nt-speed-hint-toggle').addEventListener('click', () => {
+        sp.hint = !sp.hint;
+        const row = $('#nt-speed-hint-row');
+        if (row) row.hidden = !sp.hint;
+        $('#nt-speed-hint-toggle').textContent = sp.hint ? t('Hide hint') : t('Show hint');
+        $('#nt-speed-input')?.focus();
+      });
+      $('#nt-speed-stop').addEventListener('click', () => finishSpeedTest());
+      requestAnimationFrame(() => input.focus());
+      return;
+    }
+
+    if (sp && sp.finished && sp.result) {
+      const r = sp.result;
+      body.innerHTML = `
+        <div class="nt-result-card card">
+          <div class="nt-result-emoji">⚡</div>
+          <h2>${esc(t("Time's up!"))}</h2>
+          <p class="nt-result-sub">${esc(t('{0}-second speed test', r.duration))}</p>
+          <div class="nt-result-grid">
+            <div><span>${esc(t('WPM'))}</span><b>${r.wpm}</b></div>
+            <div><span>${esc(t('Accuracy'))}</span><b>${r.accuracy}%</b></div>
+            <div><span>${esc(t('Correct'))}</span><b>${r.correct}</b></div>
+            <div><span>${esc(t('Mistakes'))}</span><b>${r.wrong}</b></div>
+          </div>
+          ${r.isBest ? `<div class="nt-new-best">🏆 ${esc(t('New best WPM!'))}</div>` : (r.prevBest ? `<div class="nt-result-best">${esc(t('Best WPM: {0}', r.prevBest))}</div>` : '')}
+          <div class="nt-result-actions">
+            <button type="button" class="btn primary" id="nt-speed-again">${esc(t('Try again'))}</button>
+            <button type="button" class="btn ghost" id="nt-speed-back">${esc(t('Back to speed test'))}</button>
+          </div>
+        </div>
+      `;
+      $('#nt-speed-again').addEventListener('click', () => startSpeedTest(sp.duration));
+      $('#nt-speed-back').addEventListener('click', () => { teardown(); state.speed = null; renderSpeed(); });
+      return;
+    }
+
+    // start screen
+    const durations = [30, 60, 120];
+    body.innerHTML = `
+      <div class="card nt-speed-start">
+        <div class="nt-speed-emoji">⚡</div>
+        <h3>${esc(t('Timed Speed Test'))}</h3>
+        <p>${esc(t('Type as many Nepali letters, words and sentences as you can before the timer runs out. Enter checks and moves to the next item.'))}</p>
+        <div class="nt-duration-row">
+          ${durations.map(d => `<button type="button" class="nt-duration ${state.speedDuration === d ? 'on' : ''}" data-sec="${d}">${d}s</button>`).join('')}
+        </div>
+        <div class="nt-speed-best">
+          <div><span>${esc(t('Best WPM'))}</span><b>${progress.bestWpm || '—'}</b></div>
+          <div><span>${esc(t('Best accuracy'))}</span><b>${progress.bestAccuracy ? fmtPct(progress.bestAccuracy) : '—'}</b></div>
+        </div>
+        <button type="button" class="btn primary wide" id="nt-speed-start">${esc(t('Start {0}-second test', state.speedDuration))}</button>
+      </div>
+    `;
+    body.querySelectorAll('[data-sec]').forEach(b => b.addEventListener('click', () => {
+      state.speedDuration = Number(b.dataset.sec);
+      renderSpeed();
+    }));
+    $('#nt-speed-start').addEventListener('click', () => startSpeedTest(state.speedDuration));
+  }
+
+  function submitSpeed() {
+    const sp = state.speed;
+    if (!sp || !sp.running) return;
+    const input = $('#nt-speed-input');
+    if (!input) return;
+    const raw = input.value;
+    if (!raw.trim()) { input.focus(); return; }
+    const item = sp.pool[sp.index % sp.pool.length];
+    const got = transliterate(raw);
+    const fb = $('#nt-speed-feedback');
+    if (isCorrect(raw, item.ne)) {
+      sp.correct += 1;
+      sp.chars += item.ne.length;
+      sp.index += 1;
+      haptic(8);
+      if (sp.index >= sp.pool.length) sp.pool = shuffle(ALL_ITEMS);
+      paintSpeedItem();
+      requestAnimationFrame(() => $('#nt-speed-input')?.focus());
+    } else {
+      sp.wrong += 1;
+      haptic(18);
+      input.classList.add('bad');
+      if (fb) {
+        fb.className = 'nt-feedback bad';
+        fb.innerHTML = `✕ ${esc(t('Not yet'))} — ${esc(t('you typed'))}: <b>${esc(got || '—')}</b>`;
+      }
+      input.select();
+      paintSpeedLive();
+    }
+  }
+
+  function finishSpeedTest() {
+    const sp = state.speed;
+    if (!sp || sp.finished) return;
+    clearInterval(speedTick); speedTick = null;
+    sp.running = false;
+    sp.finished = true;
+    const elapsed = Math.max(1, (Math.min(Date.now(), sp.endsAt) - sp.startedAt) / 1000);
+    const attempts = sp.correct + sp.wrong;
+    const accuracy = attempts ? Math.round((sp.correct / attempts) * 100) : 100;
+    const wpm = Math.round((sp.chars / 5) / (elapsed / 60));
+    const prevBest = progress.bestWpm || 0;
+    const isBest = wpm > prevBest;
+    progress.sessions = (progress.sessions || 0) + 1;
+    progress.totalCorrect = (progress.totalCorrect || 0) + sp.correct;
+    progress.totalWrong = (progress.totalWrong || 0) + sp.wrong;
+    if (isBest) progress.bestWpm = wpm;
+    if (accuracy > (progress.bestAccuracy || 0)) progress.bestAccuracy = accuracy;
+    saveProgress();
+    if (sp.correct > 0) addXP(5);
+    sp.result = {
+      duration: sp.duration,
+      wpm,
+      accuracy,
+      correct: sp.correct,
+      wrong: sp.wrong,
+      elapsed: Math.round(elapsed),
+      isBest,
+      prevBest,
+    };
+    paintHeroStats();
+    renderSpeed();
+  }
+
+  // =====================================================================
+  // TUTORIAL
+  // =====================================================================
+  function tableHTML(headers, rows) {
+    return `
+      <div class="nt-table-wrap">
+        <table class="nt-table">
+          <thead><tr>${headers.map(h => `<th>${esc(h)}</th>`).join('')}</tr></thead>
+          <tbody>${rows.map(r => `<tr>${r.map(c => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody>
+        </table>
+      </div>`;
+  }
+
+  function renderTutorial() {
+    paintTabs();
+    body.innerHTML = `
+      <div class="nt-tutorial">
+        <div class="nt-tutorial-intro">
+          <div class="nt-tutorial-badge">📖 ${esc(t('Best tutorials'))}</div>
+          <h3>${esc(t('Learn the system in 2 minutes'))}</h3>
+          <p>${esc(t('Every lesson uses the same simple romanization. Read the cards below once, then jump into practice.'))}</p>
+          <div class="nt-tutorial-actions">
+            <button type="button" class="btn primary" id="nt-tut-start">${esc(t('Start Lesson 1'))} →</button>
+            <button type="button" class="btn ghost" id="nt-tut-convert">${esc(t('Open converter'))}</button>
+          </div>
+        </div>
+        ${TYPING_TUTORIALS.map(tut => `
+          <div class="card nt-tut-card">
+            <div class="nt-tut-head">
+              <span class="nt-tut-num">${esc(tut.icon)}</span>
+              <h3>${esc(tut.title)}</h3>
+            </div>
+            ${tut.points?.length ? `<ul class="nt-tut-points">${tut.points.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}
+            ${tut.vowelTable ? tableHTML(['Nepali', 'Type', 'Sound'], VOWEL_TABLE) : ''}
+            ${tut.matraTable ? tableHTML(['Matra', 'Type', 'Example'], MATRA_TABLE) : ''}
+            ${tut.consonantTable ? tableHTML(['Letter', 'Type'], CONSONANT_TABLE) : ''}
+          </div>`).join('')}
+        <div class="nt-tutorial-foot">
+          <button type="button" class="btn primary" id="nt-tut-start2">${esc(t('Start Lesson 1'))} →</button>
+          <button type="button" class="btn ghost" id="nt-tut-convert2">${esc(t('Open converter'))}</button>
+        </div>
+      </div>
+    `;
+    $('#nt-tut-start')?.addEventListener('click', () => startLesson(TYPING_LESSONS[0].id));
+    $('#nt-tut-start2')?.addEventListener('click', () => startLesson(TYPING_LESSONS[0].id));
+    $('#nt-tut-convert')?.addEventListener('click', () => switchTab('convert'));
+    $('#nt-tut-convert2')?.addEventListener('click', () => switchTab('convert'));
+  }
+
+  // =====================================================================
+  // BODY ROUTER
+  // =====================================================================
+  function paintBody() {
+    if (state.tab === 'lessons') {
+      if (state.practice) renderPractice(); else renderLessonList();
+    } else if (state.tab === 'convert') {
+      renderConvert();
+    } else if (state.tab === 'speed') {
+      renderSpeed();
+    } else {
+      renderTutorial();
+    }
+  }
+
+  paintTabs();
+  paintHeroStats();
+  paintBody();
+
+  return () => {
+    teardown();
+  };
+}
