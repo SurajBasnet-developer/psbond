@@ -1,14 +1,15 @@
-// Nepali Proofreader — offline rule-based Unicode / spelling / grammar checker.
+// Nepali Proofreader — Unicode / spelling / grammar / vocabulary checker.
 // Pure logic (no browser APIs) so it can be tested in Node.
 //
 // It detects:
 //   1. Malformed Unicode / wrong matra & sign order (e.g. िक → कि, कंा → कां)
-//   2. Common Nepali spelling mistakes (हरु → हरू, तपाईको → तपाईंको, छन → छन् …)
+//   2. Common Nepali dictionary / spelling mistakes (हरु → हरू, तपाईको → तपाईंको, छन → छन् …)
 //   3. Grammar / spacing rules (गर्नु पर्छ → गर्नुपर्छ, हामीसंग → हामीसँग)
-//   4. Short/long matra & nasalization slips using the built-in lexicon
-//      (पानि → पानी, बहिनि → बहिनी, गाउं → गाउँ …)
+//   4. Short/long matra & nasalization slips (पानि → पानी, गाउं → गाउँ …)
+//   5. Unknown vocabulary using the lazy-loaded Nepali dictionary plus an
+//      inflection-aware morphology filter, with ranked word suggestions.
 //
-// Every issue carries non-overlapping [start, end) offsets plus one or more
+// Every issue carries non-overlapping [start, end) offsets plus zero or more
 // suggested correct words, ready for inline red underlines + hover fixes.
 
 import { TYPING_LESSONS } from '../data/typingLessons.js';
@@ -30,6 +31,14 @@ function isIndependentVowel(c) {
   return (n >= 0x0904 && n <= 0x0914) || n === 0x0960 || n === 0x0961 || (n >= 0x0972 && n <= 0x0977);
 }
 function isLetter(c) { return isConsonant(c) || isIndependentVowel(c); }
+function letterCount(word) {
+  let n = 0;
+  for (const c of word) if (isLetter(c)) n++;
+  return n;
+}
+function normalizeWord(word) {
+  return String(word ?? '').normalize('NFC').replace(/[\u200c\u200d]/g, '');
+}
 function isMatra(c) {
   const n = code(c);
   return (n >= 0x093E && n <= 0x094C && n !== 0x094D) || n === 0x0962 || n === 0x0963;
@@ -241,6 +250,7 @@ function ruleFix(word) {
   }
 
   for (const [from, to] of PREFIX_FIXES) {
+    if (from === 'बिस्तार' && word.startsWith('बिस्तारै')) continue;
     if (word.startsWith(from)) {
       return { reason: 'Common spelling mistake', suggestions: [to + word.slice(from.length)] };
     }
@@ -265,6 +275,11 @@ function ruleFix(word) {
     let rest = word.slice(4); // "तपाई" is 4 code points
     if (rest.startsWith('\u0901')) rest = rest.slice(1);
     return { reason: 'Common spelling mistake', suggestions: ['तपाईं' + rest] };
+  }
+
+  // हुँदा / हुँदै / हुँदैन need a chandrabindu after हु.
+  if (word.startsWith('हुद')) {
+    return { reason: 'Common spelling mistake', suggestions: [`हुँद${word.slice(3)}`] };
   }
 
   // आउँछ / गाउँछ / पाउँछ — chandrabindu before छ and दा/दै.
@@ -347,6 +362,9 @@ const EXTRA_WORDS = `
 उदास व्यस्त खाली पूरा आधा सस्तो महँगो पुरानो ताजा सुक्खा भिजेको उज्यालो अँध्यारो गहिरो उथलो फराकिलो साँघुरो
 उच्च निम्न भित्री बाहिरी माथिल्लो तल्लो अगाडिको पछाडिको बायाँ दायाँ सिधा घुमाउरो
 केहीजना थोरैजना धेरैजसो मूला फुल अनुसार
+नाश्ता बगैंचा बगैचा घमण्ड संघर्ष शंका अगस्ट स्टाइल कयौँ हाम्रै तिम्रै मेरै तेरै
+उसकै उनकै यसकै त्यसकै समात समात्नु सधैं छैन छैनौ छैनन् छैनस् हैन हैनन् होइनन् होइनौ
+थिएन थिएनन् थिएँ थियौ थियौँ थिइनँ थिइन् थिए थियो थिएनौ होलान् होलिन् होलास् होलौँ
 `.trim().split(/\s+/);
 
 function tokenizeWords(text) {
@@ -364,11 +382,14 @@ function tokenizeWords(text) {
 const LEXICON = new Set();
 for (const lesson of TYPING_LESSONS) {
   for (const item of lesson.items) {
-    for (const w of tokenizeWords(item.ne)) LEXICON.add(w.normalize('NFC'));
+    for (const w of tokenizeWords(item.ne)) {
+      const nw = normalizeWord(w);
+      if (nw.length >= 2) LEXICON.add(nw);
+    }
   }
 }
 for (const w of EXTRA_WORDS) {
-  if (w && w.length >= 2) LEXICON.add(w.normalize('NFC'));
+  if (w && w.length >= 2) LEXICON.add(normalizeWord(w));
 }
 // Explicitly keep common valid variants out of the suggestion pool.
 for (const w of ['मूला', 'फुल', 'हजुर', 'अनुसार']) LEXICON.add(w);
@@ -426,7 +447,7 @@ function editDistance(a, b) {
 }
 
 function lexiconFix(word) {
-  const w = word.normalize('NFC');
+  const w = normalizeWord(word);
   if (LEXICON.has(w)) return null;
   if ([...w].filter(isLetter).length < 2) return null;
   const candidates = SKELETON_MAP.get(skeleton(w));
@@ -440,15 +461,458 @@ function lexiconFix(word) {
 }
 
 // ---------------------------------------------------------------------------
+// Full vocabulary (lazy-loaded compact dictionary) + inflection-aware lookup
+// ---------------------------------------------------------------------------
+// The dictionary asset is built by scripts/build-nepali-lexicon.mjs from the
+// Varnavinyas word list (MIT / Apache-2.0). It is fetched only when the canvas
+// opens, so the rest of the app and typing lessons stay lightweight/offline.
+const DICT_WORDS = new Set();
+let vocabState = 'idle'; // idle | loading | ready | error
+let vocabLoadPromise = null;
+let morphologyCache = new Map();
+let suggestionIndex = null;
+let suggestionCache = new Map();
+
+export function getNepaliLexiconState() { return vocabState; }
+export function isNepaliLexiconReady() { return vocabState === 'ready'; }
+
+export function decodeFrontCoded(text) {
+  const out = [];
+  let prev = '';
+  for (const line of String(text ?? '').split(/\r?\n/)) {
+    if (line.length < 2) continue;
+    const n = parseInt(line.slice(0, 2), 16);
+    if (!Number.isFinite(n)) continue;
+    const word = prev.slice(0, n) + line.slice(2);
+    if (word) out.push(word);
+    prev = word;
+  }
+  return out;
+}
+
+export function initVocabulary(words) {
+  DICT_WORDS.clear();
+  for (const rawWord of words || []) {
+    const w = normalizeWord(rawWord);
+    if (w) DICT_WORDS.add(w);
+  }
+  vocabState = 'ready';
+  morphologyCache = new Map();
+  suggestionIndex = null;
+  suggestionCache = new Map();
+}
+
+export function loadNepaliLexicon(url = '/data/nepali-words.gz') {
+  if (vocabState === 'ready') return Promise.resolve();
+  if (vocabLoadPromise) return vocabLoadPromise;
+  vocabState = 'loading';
+  vocabLoadPromise = (async () => {
+    try {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Nepali lexicon request failed (${res.status})`);
+      const buffer = await res.arrayBuffer();
+      if (typeof DecompressionStream !== 'function') {
+        throw new Error('gzip decompression is not supported in this browser');
+      }
+      const stream = new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'));
+      const text = await new Response(stream).text();
+      initVocabulary(decodeFrontCoded(text));
+    } catch (err) {
+      vocabState = 'error';
+      vocabLoadPromise = null;
+      throw err;
+    }
+  })();
+  return vocabLoadPromise;
+}
+
+function hasStaticWord(w) {
+  return LEXICON.has(w) || DICT_WORDS.has(w);
+}
+
+// Common multi-word postpositions / case endings. Stripping one and checking
+// the base recursively handles चिठीमा, किताबहरूलाई, घरसम्मको, तिमीबिना, etc.
+const POST_SUFFIXES = [
+  'लाई', 'बाट', 'देखि', 'सम्म', 'सँग', 'सित', 'तिर', 'जस्तो', 'जस्तै',
+  'जस्ता', 'जस्ती', 'भन्दा', 'माथि', 'तल', 'अघि', 'पछि', 'भित्र', 'बाहिर',
+  'नजिक', 'टाढा', 'बिना', 'बारे', 'अनुसार', 'मार्फत', 'साथ', 'सहित',
+  'द्वारा', 'हरू', 'सँगै', 'प्रति', 'बाहेक', 'मध्ये', 'बीच',
+  'ले', 'को', 'का', 'की', 'मा', 'मै',
+].sort((a, b) => b.length - a.length);
+
+const PRESENT_SUFFIXES = [
+  'दछिन्', 'दछन्', 'दछौँ', 'दछौं', 'दछौ', 'दछस्', 'दछु', 'दछ',
+  'छौं', 'छौँ', 'छौ', 'छन्', 'छिन्', 'छस्', 'छु', 'छे', 'छ',
+].sort((a, b) => b.length - a.length);
+
+const NEGATIVE_SUFFIXES = [
+  'दैनन्', 'दैनौँ', 'दैनौं', 'दैनौ', 'दैन', 'दिनन्', 'दिनौ', 'दिनँ',
+  'दिन', 'दिएनन्', 'दिएन', 'दिए', 'दिने', 'दिन्छ',
+  'न्नौँ', 'न्नौं', 'न्नन्', 'न्नौ', 'न्नँ', 'न्न',
+].sort((a, b) => b.length - a.length);
+
+const PAST_SUFFIXES = [
+  'ियोस्', 'िएको', 'िएका', 'िएकी', 'िएर', 'िए', 'ेको', 'ेका', 'ेकी', 'ेकै',
+  'ेर', 'ेँ', 'ें', 'े', 'एको', 'एका', 'एकी', 'एर', 'एँ', 'ए',
+  '्यौँ', '्यौं', '्यौ', '्यो', 'यौँ', 'यौं', 'यौ', 'यो',
+  'ँदै', 'ँदा', '्दै', '्दा', 'दै', 'दा', 'ौँ', 'ौं',
+  'ओस्', 'ोस्', 'योस्', 'एनन्', 'एनौ', 'एन', 'ेनन्', 'ेनौ', 'ेन',
+  'थेँ', 'थे', 'थ्यो', 'थिन्', 'लान्', 'लिन्', 'लास्',
+  'िनँ', 'िनन्', 'िनौ', 'िनौँ', 'िन्',
+  'इनँ', 'इनन्', 'इनौ', 'इनौँ', 'इन्', 'ऊ',
+].sort((a, b) => b.length - a.length);
+
+const IRREGULAR_VERB_STEMS = new Map(Object.entries({
+  'गय': 'जानु', 'गइ': 'जानु', 'गए': 'जानु', 'ग': 'जानु', 'जा': 'जानु',
+  'दिए': 'दिनु', 'दिल': 'दिनु', 'दि': 'दिनु', 'दिइ': 'दिनु', 'दे': 'दिनु',
+  'लिए': 'लिनु', 'लि': 'लिनु', 'लिइ': 'लिनु', 'ले': 'लिनु',
+  'पिए': 'पिउनु', 'पि': 'पिउनु', 'पिइ': 'पिउनु',
+  'खाए': 'खानु', 'खा': 'खानु',
+  'भए': 'हुनु', 'भइ': 'हुनु', 'भ': 'हुनु', 'हो': 'हुनु', 'छै': 'हुनु',
+  'आए': 'आउनु', 'आइ': 'आउनु', 'आ': 'आउनु',
+  'गरे': 'गर्नु', 'लागे': 'लाग्नु', 'रहे': 'रहनु',
+}));
+
+function verbStemCandidates(stem) {
+  const out = new Set();
+  const add = s => { if (s && letterCount(s) >= 2) out.add(s); };
+  if (!stem) return out;
+  if (IRREGULAR_VERB_STEMS.has(stem)) add(IRREGULAR_VERB_STEMS.get(stem));
+  add(stem);
+
+  if (stem.endsWith(VIRAMA)) {
+    add(stem + 'नु');
+    add(stem.slice(0, -1) + 'ु');
+    if (stem.endsWith('िन्')) add(stem.slice(0, -3) + '्नु');
+  } else if (/[\u0900\u0901\u0902]$/.test(stem)) {
+    const base = stem.slice(0, -1);
+    add(base + 'नु');
+    add(base + '्नु');
+    if (IRREGULAR_VERB_STEMS.has(base)) add(IRREGULAR_VERB_STEMS.get(base));
+    if (base.endsWith(VIRAMA)) {
+      add(base + 'नु');
+      add(base.slice(0, -1) + 'ु');
+    }
+  } else if (stem.endsWith('न')) {
+    add(stem + '्नु');
+    add(stem + 'नु');
+  } else if (/[अआइईउऊएऐओऔ\u093E-\u094C]$/.test(stem)) {
+    add(stem + 'नु');
+    add(stem + '्नु');
+    if (stem.endsWith('ा')) add(stem + 'उनु');
+  } else if (isLetter(stem[stem.length - 1])) {
+    add(stem + '्नु');
+    add(stem + 'नु');
+  }
+  return out;
+}
+
+function stemIsKnown(stem, depth) {
+  for (const candidate of verbStemCandidates(stem)) {
+    if (hasStaticWord(candidate) || isKnownStatic(candidate, depth + 1)) return true;
+  }
+  return false;
+}
+
+function knownBase(word, depth) {
+  if (!word) return false;
+  if (hasStaticWord(word)) return true;
+  return isKnownStatic(word, depth + 1);
+}
+
+function isKnownStatic(word, depth = 0) {
+  const w = normalizeWord(word);
+  if (!w) return false;
+  if (hasStaticWord(w)) return true;
+  if (depth > 3 || letterCount(w) < 2) return false;
+  if (morphologyCache.has(w)) return morphologyCache.get(w);
+  // Guard against recursion while evaluating this word.
+  morphologyCache.set(w, false);
+  const ok = matchKnownWord(w, depth);
+  morphologyCache.set(w, ok);
+  return ok;
+}
+
+function matchKnownWord(w, depth) {
+  // 1. Postposition / plural / case endings.
+  for (const suffix of POST_SUFFIXES) {
+    if (!w.endsWith(suffix) || w.length <= suffix.length) continue;
+    const base = w.slice(0, -suffix.length);
+    if (letterCount(base) >= 2 || ['म', 'तँ', 'उ', 'ऊ'].includes(base)) {
+      if (knownBase(base, depth)) return true;
+    }
+    // उसँग / जसँग — overlapping स between pronoun and सँग.
+    if (suffix === 'सँग' && w.length > 2) {
+      const altBase = w.slice(0, -2);
+      if (letterCount(altBase) >= 2 && knownBase(altBase, depth)) return true;
+    }
+  }
+
+  // Infinitive/gerund without final ु (गर्न, राख्न, गुमाउन).
+  if (w.endsWith('न') && hasStaticWord(w + 'ु')) return true;
+
+  // Negative imperative न + verb (नछोड, नबस, नसोध).
+  if (w.startsWith('न') && w.length > 2 && knownBase(w.slice(1), depth)) return true;
+
+  // 2. Progressive: <verb-stem> + िरहे/िरह...
+  const prog = /^(.+?)िरह(.*)$/.exec(w);
+  if (prog) {
+    const left = prog[1];
+    const right = prog[2];
+    if (letterCount(left) >= 1 && stemIsKnown(left, depth)) {
+      if (right === '') return true;
+      if (/^(?:ेको|ेका|ेकी|ेर|े|न्छ|न्छु|न्छन्|न्छौ|न्छौं|न्छौँ|नु|ने|ँदा|ँदै|्दा|्दै|यो|ए|एको|एका|एकी|एर)$/.test(right)) return true;
+    }
+  }
+
+  // 3. Joined compound verbs: गर्नुपर्छ, बनाउनुभयो, गर्नुहोस्, गर्नुस्.
+  let m = /^(.+?)(पर्छ|पर्छन्|पर्ने|पर्नेछ|पर्नेछन्|पर्‍यो|पर्‍यौ|पर्दैन|पर्दैनन्|पर्थ्यो|परेको|परेका|पर्दा|पर्नुपर्छ|पर्नु)$/.exec(w);
+  if (m && m[1].endsWith('नु') && knownBase(m[1], depth)) return true;
+  m = /^(.+?)(सक्छ|सक्छन्|सक्छु|सक्छौ|सक्छौं|सक्छौँ|सक्नु|सक्ने|सके|सक्दैन|सक्दैनन्)$/.exec(w);
+  if (m && knownBase(m[1], depth)) return true;
+  m = /^(.+?नु)(हुन्छ|हुन्छन्|हुन्छु|हुन्छौ|हुन्छौं|हुन्छौँ|हुने|हुनु|होस्|हुन|हुन्|हुदैन|हुँदैन|भयो|भए|भएका|भएको|भएकी|भइन्|भएन)$/.exec(w);
+  if (m && knownBase(m[1], depth)) return true;
+  if (w.endsWith('होस्') && w.length > 4) {
+    const base = w.slice(0, -3);
+    if (base.endsWith('नु') && knownBase(base, depth)) return true;
+  }
+  if (w.endsWith('नुस्') && w.length > 4 && knownBase(w.slice(0, -2), depth)) return true;
+
+  // 4. Negative verb forms.
+  for (const suffix of NEGATIVE_SUFFIXES) {
+    if (!w.endsWith(suffix) || w.length <= suffix.length) continue;
+    const stem = w.slice(0, -suffix.length);
+    if (letterCount(stem) >= 1 && stemIsKnown(stem, depth)) return true;
+  }
+
+  // 5. Present / future forms: <stem> + छ...
+  for (const suffix of PRESENT_SUFFIXES) {
+    if (!w.endsWith(suffix) || w.length <= suffix.length) continue;
+    const stem = w.slice(0, -suffix.length);
+    if (letterCount(stem) >= 2 && stemIsKnown(stem, depth)) return true;
+  }
+
+  // 6. Past, participle, hortative and imperative forms.
+  for (const suffix of PAST_SUFFIXES) {
+    if (!w.endsWith(suffix) || w.length <= suffix.length) continue;
+    const stem = w.slice(0, -suffix.length);
+    if (letterCount(stem) < 1) continue;
+    if (IRREGULAR_VERB_STEMS.has(stem) && knownBase(IRREGULAR_VERB_STEMS.get(stem), depth)) return true;
+    if (stemIsKnown(stem, depth)) return true;
+  }
+
+  // Irregular past stems followed by endings (गयौँ, दिएन, आएन ...).
+  for (const [stemKey, infinitive] of IRREGULAR_VERB_STEMS) {
+    if (!w.startsWith(stemKey) || w.length <= stemKey.length) continue;
+    const rest = w.slice(stemKey.length);
+    if (/^(?:ँ|ं|ौ|ौँ|ौं|न्|यो|यौ|यौँ|यौं|ए|एको|एका|एकी|एर|इन्|इन|िए|ि|े|नु|ने)$/.test(rest)) {
+      if (knownBase(infinitive, depth)) return true;
+    }
+  }
+
+  // Adjective plural / feminine forms from the -ो stem (ठूला, राम्री).
+  if (w.endsWith('ा') || w.endsWith('ी')) {
+    if (hasStaticWord(w.slice(0, -1) + 'ो')) return true;
+  }
+
+  // 7. Compound words built from two known parts (त्यतिबेला, त्यसैगरी ...).
+  if (depth < 2 && letterCount(w) >= 5) {
+    const chars = [...w];
+    for (let i = 2; i <= chars.length - 2; i++) {
+      const a = chars.slice(0, i).join('');
+      const b = chars.slice(i).join('');
+      if (letterCount(a) >= 2 && letterCount(b) >= 2
+        && (letterCount(a) >= 3 || letterCount(b) >= 3)
+        && !a.endsWith(VIRAMA)
+        && knownBase(a, depth) && knownBase(b, depth)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isKnownWord(word, userSet) {
+  const w = normalizeWord(word);
+  if (!w) return false;
+  if (userSet && userSet.has(w)) return true;
+  return isKnownStatic(w, 0);
+}
+
+// ---------------------------------------------------------------------------
+// Vocabulary suggestions — phonetic bucket + edit distance 1 + weighted
+// Damerau-Levenshtein ranking tuned for Devanagari matra/nasal confusions.
+// ---------------------------------------------------------------------------
+const PHON_INDEPENDENT = { 'अ': 'a', 'आ': 'a', 'इ': 'i', 'ई': 'i', 'उ': 'u', 'ऊ': 'u', 'ऋ': 'ri', 'ॠ': 'ri', 'ए': 'e', 'ऐ': 'ai', 'ओ': 'o', 'औ': 'au' };
+const PHON_MATRA = { 'ा': 'a', 'ि': 'i', 'ी': 'i', 'ु': 'u', 'ू': 'u', 'ृ': 'ri', 'ॄ': 'ri', 'े': 'e', 'ै': 'ai', 'ो': 'o', 'ौ': 'au', 'ं': '', 'ँ': '', 'ः': '', '्': '', '़': '', 'ॅ': 'a', 'ॉ': 'o' };
+const PHON_CONS = { 'क': 'k', 'ख': 'kh', 'ग': 'g', 'घ': 'gh', 'ङ': 'ng', 'च': 'c', 'छ': 'ch', 'ज': 'j', 'झ': 'jh', 'ञ': 'ny', 'ट': 't', 'ठ': 'th', 'ड': 'd', 'ढ': 'dh', 'ण': 'n', 'त': 't', 'थ': 'th', 'द': 'd', 'ध': 'dh', 'न': 'n', 'प': 'p', 'फ': 'ph', 'ब': 'b', 'भ': 'bh', 'म': 'm', 'य': 'y', 'र': 'r', 'ल': 'l', 'व': 'b', 'श': 's', 'ष': 's', 'स': 's', 'ह': 'h' };
+
+function phoneticKey(word) {
+  let out = '';
+  for (const c of word) {
+    if (PHON_CONS[c] != null) out += PHON_CONS[c];
+    else if (PHON_INDEPENDENT[c] != null) out += PHON_INDEPENDENT[c];
+    else if (PHON_MATRA[c] != null) out += PHON_MATRA[c];
+    else out += c;
+  }
+  return out.replace(/(.)\1+/g, '$1');
+}
+
+const VOWEL_SIGN_CHARS = 'ािीुूृॄेैोौंँः्';
+const VOWEL_CONFUSION_PAIRS = new Set(['िी', 'ीि', 'ुू', 'ूु', 'ंँ', 'ँं', 'ेै', 'ैे', 'ोौ', 'ौो']);
+const CONSONANT_CONFUSION_PAIRS = new Set([
+  'शष', 'षश', 'सश', 'शस', 'षस', 'सष', 'बव', 'वब', 'नण', 'णन',
+  'तट', 'टत', 'ठथ', 'थठ', 'डद', 'दड', 'ढध', 'धढ', 'डढ', 'ढड',
+]);
+const isVowelSignChar = c => VOWEL_SIGN_CHARS.includes(c);
+
+function substitutionCost(a, b) {
+  if (a === b) return 0;
+  const pair = a + b;
+  if (VOWEL_CONFUSION_PAIRS.has(pair)) return 0.35;
+  if (CONSONANT_CONFUSION_PAIRS.has(pair)) return 0.45;
+  if (a === VIRAMA || b === VIRAMA) return 0.55;
+  if (isVowelSignChar(a) && isVowelSignChar(b)) return 0.6;
+  if (isVowelSignChar(a) || isVowelSignChar(b)) return 0.65;
+  return 1;
+}
+function insertionCost(c) {
+  if (c === VIRAMA) return 0.5;
+  if (isVowelSignChar(c)) return 0.45;
+  return 1;
+}
+
+function weightedDamerau(a, b) {
+  const A = [...a];
+  const B = [...b];
+  const m = A.length;
+  const n = B.length;
+  if (!m) return B.reduce((sum, c) => sum + insertionCost(c), 0);
+  if (!n) return A.reduce((sum, c) => sum + insertionCost(c), 0);
+  let prev2 = null;
+  let prev = new Array(n + 1).fill(0);
+  for (let j = 1; j <= n; j++) prev[j] = prev[j - 1] + insertionCost(B[j - 1]);
+  for (let i = 1; i <= m; i++) {
+    const cur = new Array(n + 1).fill(0);
+    cur[0] = prev[0] + insertionCost(A[i - 1]);
+    for (let j = 1; j <= n; j++) {
+      let v = Math.min(
+        prev[j] + insertionCost(A[i - 1]),
+        cur[j - 1] + insertionCost(B[j - 1]),
+        prev[j - 1] + substitutionCost(A[i - 1], B[j - 1]),
+      );
+      if (i > 1 && j > 1 && prev2 && A[i - 1] === B[j - 2] && A[i - 2] === B[j - 1]) {
+        v = Math.min(v, prev2[j - 2] + 0.7);
+      }
+      cur[j] = v;
+    }
+    prev2 = prev;
+    prev = cur;
+  }
+  return prev[n];
+}
+
+const SUGGEST_ALPHABET = Array.from(
+  'अआइईउऊएऐओऔकखगघङचछजझञटठडढणतथदधनपफबभमयरलवशषसहािीुूृेैोौंँः्'
+);
+
+function getSuggestionIndex() {
+  if (suggestionIndex) return suggestionIndex;
+  const index = new Map();
+  const add = w => {
+    const key = phoneticKey(w);
+    if (!key) return;
+    let bucket = index.get(key);
+    if (!bucket) { bucket = []; index.set(key, bucket); }
+    bucket.push(w);
+  };
+  for (const w of LEXICON) add(w);
+  if (vocabState === 'ready') {
+    for (const w of DICT_WORDS) {
+      if (!LEXICON.has(w)) add(w);
+    }
+  }
+  suggestionIndex = index;
+  return index;
+}
+
+export function suggestNepaliWords(word, limit = 5) {
+  const w = normalizeWord(word);
+  if (!w) return [];
+  if (suggestionCache.has(w)) return suggestionCache.get(w).slice(0, limit);
+
+  const maxDistance = Math.max(1.25, Math.min(3.2, [...w].length * 0.5));
+  const scored = new Map();
+  const consider = candidate => {
+    if (!candidate || candidate === w || scored.has(candidate)) return;
+    if (!hasStaticWord(candidate)) return;
+    const distance = weightedDamerau(w, candidate);
+    if (distance <= maxDistance) scored.set(candidate, distance);
+  };
+
+  for (const candidate of getSuggestionIndex().get(phoneticKey(w)) || []) consider(candidate);
+
+  const chars = [...w];
+  // Edit distance 1: deletion.
+  for (let i = 0; i < chars.length; i++) {
+    consider(chars.slice(0, i).concat(chars.slice(i + 1)).join(''));
+  }
+  // Transposition of adjacent characters.
+  for (let i = 0; i < chars.length - 1; i++) {
+    if (chars[i] === chars[i + 1]) continue;
+    const copy = chars.slice();
+    [copy[i], copy[i + 1]] = [copy[i + 1], copy[i]];
+    consider(copy.join(''));
+  }
+  // Replacement.
+  for (let i = 0; i < chars.length; i++) {
+    for (const ch of SUGGEST_ALPHABET) {
+      if (ch === chars[i]) continue;
+      const copy = chars.slice();
+      copy[i] = ch;
+      consider(copy.join(''));
+    }
+  }
+  // Insertion.
+  for (let i = 0; i <= chars.length; i++) {
+    for (const ch of SUGGEST_ALPHABET) {
+      consider(chars.slice(0, i).concat([ch], chars.slice(i)).join(''));
+    }
+  }
+
+  const wlen = chars.length;
+  const sorted = [...scored.entries()]
+    .sort((a, b) => {
+      const scoreA = a[1] - (LEXICON.has(a[0]) ? 0.05 : 0);
+      const scoreB = b[1] - (LEXICON.has(b[0]) ? 0.05 : 0);
+      return scoreA - scoreB
+        || Math.abs([...a[0]].length - wlen) - Math.abs([...b[0]].length - wlen)
+        || a[0].localeCompare(b[0], 'ne');
+    })
+    .slice(0, 5)
+    .map(([candidate]) => candidate);
+
+  suggestionCache.set(w, sorted);
+  return sorted.slice(0, limit);
+}
+
+// ---------------------------------------------------------------------------
 // Whole-text grammar rules (joined verb forms)
 // ---------------------------------------------------------------------------
 const JOIN_VERB_RE = /([\u0900-\u0963\u0966-\u097F\u200c\u200d]+नु)[ \t]+(पर्छ|पर्ने|पर्नेछ|पर्नेछन्|पर्‍यो|पर्दैन|पर्थ्यो|परेको|पर्नुपर्छ)/g;
 
-const PRIORITY = { unicode: 0, grammar: 1, spelling: 2, lexicon: 3 };
+const PRIORITY = { unicode: 0, grammar: 1, spelling: 2, lexicon: 3, vocabulary: 4 };
 
-export function proofreadNepali(text) {
+export function proofreadNepali(text, options = {}) {
   const src = String(text ?? '');
   const raw = [];
+  const userSet = new Set();
+  if (options.userWords) {
+    for (const u of options.userWords) {
+      const nw = normalizeWord(u);
+      if (nw) userSet.add(nw);
+    }
+  }
 
   for (const m of src.matchAll(TOKEN_RE)) {
     const start = m.index;
@@ -483,6 +947,26 @@ export function proofreadNepali(text) {
       continue;
     }
 
+    if (vocabState === 'ready') {
+      const nw = normalizeWord(word);
+      if (letterCount(nw) < 2) continue;
+      if (isKnownWord(nw, userSet)) continue;
+      const suggestions = suggestNepaliWords(nw, 5);
+      const wordSkeleton = skeleton(nw);
+      const matraOrNasal = suggestions.some(s =>
+        similarWord(nw, s) || (wordSkeleton && skeleton(s) === wordSkeleton)
+      );
+      raw.push({
+        start, end: trimmedEnd, word,
+        type: matraOrNasal ? 'spelling' : 'vocabulary',
+        reason: matraOrNasal ? 'Matra length or nasal sound' : 'Word not found in dictionary',
+        suggestions,
+        priority: matraOrNasal ? PRIORITY.lexicon : PRIORITY.vocabulary,
+      });
+      continue;
+    }
+
+    if (userSet.has(normalizeWord(word))) continue;
     const lex = lexiconFix(word);
     if (lex) {
       raw.push({
@@ -512,7 +996,7 @@ export function proofreadNepali(text) {
   let lastEnd = -1;
   for (const issue of raw) {
     if (issue.start < lastEnd) continue;
-    if (!issue.suggestions.length) continue;
+    if (!issue.suggestions.length && issue.type !== 'vocabulary') continue;
     lastEnd = issue.end;
     delete issue.priority;
     issues.push(issue);

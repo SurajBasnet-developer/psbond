@@ -8,15 +8,25 @@ import {
   VOWEL_TABLE, MATRA_TABLE, CONSONANT_TABLE,
 } from '../modules/nepaliTyping.js';
 import { TYPING_MODULES, TYPING_LESSONS, TYPING_TUTORIALS } from '../data/typingLessons.js';
-import { proofreadNepali, applyCorrections } from '../modules/nepaliProofreader.js';
+import {
+  proofreadNepali, applyCorrections,
+  loadNepaliLexicon, isNepaliLexiconReady, getNepaliLexiconState,
+} from '../modules/nepaliProofreader.js';
 
 const PROGRESS_KEY = 'typingProgress';
 const CANVAS_DRAFT_KEY = 'typingCanvasDraft';
+const CANVAS_USER_WORDS_KEY = 'typingCanvasUserWords';
 const CANVAS_SAMPLE = 'नमस्ते, मेरो नाम राम हो। म तपाईको साथी हुँ। हामी सबै मिलेर काम गर्नु पर्छ। हामीसंग धेरै किताब हरु छन। आज मौसम राम्रो छ।';
 
 function loadCanvasDraft() {
   const v = get(CANVAS_DRAFT_KEY, '');
   return typeof v === 'string' ? v : '';
+}
+
+function loadCanvasUserWords() {
+  const v = get(CANVAS_USER_WORDS_KEY, []);
+  if (!Array.isArray(v)) return [];
+  return [...new Set(v.filter(w => typeof w === 'string' && w.trim()).map(w => w.trim()))];
 }
 
 function buildMarkedHTML(text, issues) {
@@ -25,7 +35,9 @@ function buildMarkedHTML(text, issues) {
   for (let i = 0; i < issues.length; i++) {
     const iss = issues[i];
     if (iss.start > pos) html += esc(text.slice(pos, iss.start));
-    const label = `${iss.word} → ${iss.suggestions.join(', ')}`;
+    const label = iss.suggestions.length
+      ? `${iss.word} → ${iss.suggestions.join(', ')}`
+      : iss.word;
     html += `<span class="np-mark" data-issue="${i}" role="button" aria-label="${esc(label)}">${esc(text.slice(iss.start, iss.end))}</span>`;
     pos = iss.end;
   }
@@ -1000,8 +1012,10 @@ export function render(view) {
 
     let text = typeof state.canvas?.text === 'string' ? state.canvas.text : '';
     let issues = [];
+    let userWords = loadCanvasUserWords();
     let activeIdx = -1;
     let composing = false;
+    let alive = true;
     let hideTimer = null;
     let saveTimer = null;
 
@@ -1011,6 +1025,37 @@ export function render(view) {
         saveTimer = null;
         set(CANVAS_DRAFT_KEY, text.slice(0, 50000));
       }, 350);
+    }
+
+    function proofreadCurrent() {
+      return proofreadNepali(text, { userWords }).issues;
+    }
+
+    function refreshProofing() {
+      const focused = document.activeElement === canvas;
+      const sel = focused ? getSelectionOffsets(canvas) : null;
+      issues = proofreadCurrent();
+      hideTip();
+      canvas.classList.toggle('is-empty', !text);
+      canvas.innerHTML = buildMarkedHTML(text, issues);
+      paintPanel();
+      if (focused) {
+        canvas.focus({ preventScroll: true });
+        if (sel) setCaretOffset(canvas, sel.start);
+      }
+    }
+
+    function addWordToDictionary(issue) {
+      if (!issue || issue.type !== 'vocabulary') return;
+      const word = issue.word.trim();
+      if (!word) return;
+      if (!userWords.includes(word)) {
+        userWords = [...userWords, word];
+        set(CANVAS_USER_WORDS_KEY, userWords.slice(0, 1000));
+      }
+      refreshProofing();
+      toast(esc(t('Added to dictionary')));
+      haptic(10);
     }
 
     function hideTip() {
@@ -1036,8 +1081,12 @@ export function render(view) {
       canvas.querySelectorAll('.np-mark.np-active').forEach(el => el.classList.remove('np-active'));
       span.classList.add('np-active');
       activeIdx = idx;
-      const typeLabels = { unicode: t('Unicode'), spelling: t('Spelling'), grammar: t('Grammar') };
+      const typeLabels = {
+        unicode: t('Unicode'), spelling: t('Spelling'),
+        grammar: t('Grammar'), vocabulary: t('Vocabulary'),
+      };
       const typeLabel = typeLabels[issue.type] || t('Spelling');
+      const hasSugg = issue.suggestions.length > 0;
       tip.innerHTML = `
         <div class="np-tip-top">
           <span class="np-tip-badge ${issue.type}">${esc(typeLabel)}</span>
@@ -1051,10 +1100,14 @@ export function render(view) {
           <span class="np-tip-label">${esc(t('Correct'))}</span>
           <span class="np-tip-sugg">
             ${issue.suggestions.map((s, i) => `<button type="button" class="np-fix-btn" data-tip-fix="${i}">${esc(s)}</button>`).join('')}
+            ${hasSugg ? '' : `<span class="np-tip-none">${esc(t('No suggestions'))}</span>`}
           </span>
         </div>
         <div class="np-tip-reason">${esc(t(issue.reason))}</div>
-        <div class="np-tip-hint">${esc(t('Tap a correct word to replace.'))}</div>
+        ${issue.type === 'vocabulary'
+          ? `<button type="button" class="np-add-btn np-tip-add" data-tip-add="1">${esc(t('Add to dictionary'))}</button>`
+          : ''}
+        <div class="np-tip-hint">${esc(t(hasSugg ? 'Tap a correct word to replace.' : 'Add this word to your personal dictionary if it is correct.'))}</div>
       `;
       tip.hidden = false;
       const r = span.getBoundingClientRect();
@@ -1074,39 +1127,61 @@ export function render(view) {
     function paintPanel() {
       const hasText = !!text.trim();
       const count = issues.length;
+      const fixable = issues.filter(issue => issue.suggestions.length > 0).length;
       const words = (text.match(/[\u0900-\u0963\u0966-\u097F]+/g) || [])
         .filter(w => /[\u0904-\u0914\u0915-\u0939\u0958-\u0961\u0978-\u097F]/.test(w)).length;
+      const lexState = getNepaliLexiconState();
       const fixAll = $('#np-fix-all');
-      if (fixAll) fixAll.disabled = !count;
+      if (fixAll) fixAll.disabled = !fixable;
       if (!hasText) {
         summaryBox.innerHTML = '';
         issueBox.innerHTML = `<div class="np-clean-hint">${esc(t('Paste Nepali text above — mistakes will be underlined in red.'))}</div>`;
         return;
       }
-      summaryBox.innerHTML = count
-        ? `<span class="np-pill bad">${esc(t('{0} issues found', count))}</span><span class="np-meta">${esc(t('{0} words', words))}</span>`
-        : `<span class="np-pill ok">✓ ${esc(t('No issues found'))}</span><span class="np-meta">${esc(t('{0} words', words))}</span>`;
+      const metaWords = `<span class="np-meta">${esc(t('{0} words', words))}</span>`;
+      if (count) {
+        summaryBox.innerHTML = `<span class="np-pill bad">${esc(t('{0} issues found', count))}</span>${metaWords}`
+          + (lexState === 'loading' ? `<span class="np-meta">${esc(t('Loading vocabulary…'))}</span>` : '')
+          + (lexState === 'error' ? `<span class="np-meta">${esc(t('Vocabulary check unavailable'))}</span>` : '');
+      } else if (lexState === 'loading') {
+        summaryBox.innerHTML = `<span class="np-pill loading">${esc(t('Checking vocabulary…'))}</span>${metaWords}`;
+      } else if (lexState === 'error') {
+        summaryBox.innerHTML = `<span class="np-pill loading">${esc(t('Vocabulary check unavailable'))}</span>${metaWords}`;
+      } else {
+        summaryBox.innerHTML = `<span class="np-pill ok">✓ ${esc(t('No issues found'))}</span>${metaWords}`;
+      }
       if (!count) {
-        issueBox.innerHTML = `<div class="np-clean-hint ok">✓ ${esc(t('Your Nepali text looks clean.'))}</div>`;
+        if (lexState === 'loading') {
+          issueBox.innerHTML = `<div class="np-clean-hint">${esc(t('Loading vocabulary…'))}</div>`;
+        } else if (lexState === 'error') {
+          issueBox.innerHTML = `<div class="np-clean-hint">${esc(t('Vocabulary check unavailable'))}</div>`;
+        } else {
+          issueBox.innerHTML = `<div class="np-clean-hint ok">✓ ${esc(t('Your Nepali text looks clean.'))}</div>`;
+        }
         return;
       }
-      issueBox.innerHTML = issues.map((issue, i) => `
+      issueBox.innerHTML = issues.map((issue, i) => {
+        const hasSugg = issue.suggestions.length > 0;
+        const suggestionsHTML = hasSugg
+          ? issue.suggestions.map((s, j) => `<button type="button" class="np-fix-btn ${j === 0 ? 'primary' : ''}" data-issue="${i}" data-fix="${j}">${esc(s)}</button>`).join('')
+          : `<span class="np-no-sugg">${esc(t('No suggestions'))}</span>`;
+        return `
         <div class="np-issue-row ${issue.type}">
           <div class="np-issue-main">
             <span class="np-issue-wrong">${esc(issue.word)}</span>
             <span class="np-issue-arrow">→</span>
-            <span class="np-issue-sugg">
-              ${issue.suggestions.map((s, j) => `<button type="button" class="np-fix-btn ${j === 0 ? 'primary' : ''}" data-issue="${i}" data-fix="${j}">${esc(s)}</button>`).join('')}
-            </span>
+            <span class="np-issue-sugg">${suggestionsHTML}</span>
+            ${issue.type === 'vocabulary' ? `<button type="button" class="np-add-btn" data-add-issue="${i}">${esc(t('Add to dictionary'))}</button>` : ''}
           </div>
           <div class="np-issue-reason">${esc(t(issue.reason))}</div>
-        </div>`).join('');
+        </div>`;
+      }).join('');
     }
 
     function update(next) {
       text = next.text;
       state.canvas = { text };
-      issues = proofreadNepali(text).issues;
+      issues = proofreadCurrent();
       hideTip();
       canvas.classList.toggle('is-empty', !text);
       canvas.innerHTML = buildMarkedHTML(text, issues);
@@ -1195,6 +1270,11 @@ export function render(view) {
     tip.addEventListener('mouseleave', scheduleHideTip);
     tip.addEventListener('click', e => {
       if (e.target.closest('.np-tip-close')) { hideTip(); return; }
+      if (e.target.closest('[data-tip-add]')) {
+        const issue = issues[activeIdx];
+        if (issue) addWordToDictionary(issue);
+        return;
+      }
       const btn = e.target.closest('[data-tip-fix]');
       if (!btn) return;
       const issue = issues[activeIdx];
@@ -1203,6 +1283,12 @@ export function render(view) {
     });
 
     issueBox.addEventListener('click', e => {
+      const addBtn = e.target.closest('[data-add-issue]');
+      if (addBtn) {
+        const issue = issues[Number(addBtn.dataset.addIssue)];
+        if (issue) addWordToDictionary(issue);
+        return;
+      }
       const btn = e.target.closest('[data-issue][data-fix]');
       if (!btn) return;
       const issue = issues[Number(btn.dataset.issue)];
@@ -1211,12 +1297,12 @@ export function render(view) {
     });
 
     $('#np-fix-all').addEventListener('click', () => {
-      if (!issues.length) return;
-      const count = issues.length;
+      const fixable = issues.filter(issue => issue.suggestions.length > 0);
+      if (!fixable.length) return;
       const fixed = applyCorrections(text, issues);
       if (fixed === text) return;
       update({ text: fixed, caret: fixed.length, focus: true });
-      toast(esc(t('{0} corrections applied', count)));
+      toast(esc(t('{0} corrections applied', fixable.length)));
       haptic(14);
     });
 
@@ -1253,6 +1339,7 @@ export function render(view) {
     window.addEventListener('scroll', onScroll, true);
 
     canvasCleanup = () => {
+      alive = false;
       clearTimeout(hideTimer);
       clearTimeout(saveTimer);
       document.removeEventListener('pointerdown', onDocPointerDown);
@@ -1261,7 +1348,19 @@ export function render(view) {
       set(CANVAS_DRAFT_KEY, text.slice(0, 50000));
     };
 
+    const loadPromise = isNepaliLexiconReady() ? null : loadNepaliLexicon();
     update({ text, caret: null, focus: false });
+    if (loadPromise) {
+      loadPromise
+        .then(() => {
+          if (!alive) return;
+          refreshProofing();
+        })
+        .catch(() => {
+          if (!alive) return;
+          paintPanel();
+        });
+    }
   }
 
   // =====================================================================

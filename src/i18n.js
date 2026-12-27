@@ -618,4 +618,13 @@ const NE = {
   'Common spelling mistake': 'सामान्य हिज्जे गल्ती',
   'Matra length or nasal sound': 'मात्राको लम्बाइ वा नाकको ध्वनि',
   'These words are written joined': 'यी शब्द जोडेर लेखिन्छन्',
+  'Vocabulary': 'शब्दभण्डार',
+  'Word not found in dictionary': 'शब्दकोशमा यो शब्द भेटिएन',
+  'No suggestions': 'कुनै सुझाव छैन',
+  'Add to dictionary': 'शब्दकोशमा थप्नुहोस्',
+  'Added to dictionary': 'शब्दकोशमा थपियो',
+  'Add this word to your personal dictionary if it is correct.': 'यो शब्द सही भए व्यक्तिगत शब्दकोशमा थप्नुहोस्।',
+  'Loading vocabulary…': 'शब्दकोश लोड हुँदैछ…',
+  'Checking vocabulary…': 'शब्दकोश जाँच हुँदैछ…',
+  'Vocabulary check unavailable': 'शब्दकोश जाँच उपलब्ध छैन',
 };
