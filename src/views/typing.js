@@ -8,8 +8,74 @@ import {
   VOWEL_TABLE, MATRA_TABLE, CONSONANT_TABLE,
 } from '../modules/nepaliTyping.js';
 import { TYPING_MODULES, TYPING_LESSONS, TYPING_TUTORIALS } from '../data/typingLessons.js';
+import { proofreadNepali, applyCorrections } from '../modules/nepaliProofreader.js';
 
 const PROGRESS_KEY = 'typingProgress';
+const CANVAS_DRAFT_KEY = 'typingCanvasDraft';
+const CANVAS_SAMPLE = 'नमस्ते, मेरो नाम राम हो। म तपाईको साथी हुँ। हामी सबै मिलेर काम गर्नु पर्छ। हामीसंग धेरै किताब हरु छन। आज मौसम राम्रो छ।';
+
+function loadCanvasDraft() {
+  const v = get(CANVAS_DRAFT_KEY, '');
+  return typeof v === 'string' ? v : '';
+}
+
+function buildMarkedHTML(text, issues) {
+  let html = '';
+  let pos = 0;
+  for (let i = 0; i < issues.length; i++) {
+    const iss = issues[i];
+    if (iss.start > pos) html += esc(text.slice(pos, iss.start));
+    const label = `${iss.word} → ${iss.suggestions.join(', ')}`;
+    html += `<span class="np-mark" data-issue="${i}" role="button" aria-label="${esc(label)}">${esc(text.slice(iss.start, iss.end))}</span>`;
+    pos = iss.end;
+  }
+  if (pos < text.length) html += esc(text.slice(pos));
+  // A trailing newline needs a trailing <br> so the caret can sit on the next line.
+  if (text.endsWith('\n')) html += '<br>';
+  return html;
+}
+
+function getSelectionOffsets(root) {
+  const sel = window.getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const range = sel.getRangeAt(0);
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+  const preStart = range.cloneRange();
+  preStart.selectNodeContents(root);
+  preStart.setEnd(range.startContainer, range.startOffset);
+  const start = preStart.toString().length;
+  const preEnd = range.cloneRange();
+  preEnd.selectNodeContents(root);
+  preEnd.setEnd(range.endContainer, range.endOffset);
+  const end = preEnd.toString().length;
+  return { start, end };
+}
+
+function setCaretOffset(root, offset) {
+  const sel = window.getSelection();
+  if (!sel) return;
+  const range = document.createRange();
+  let remaining = Math.max(0, offset);
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  let node;
+  let placed = false;
+  while ((node = walker.nextNode())) {
+    const len = node.nodeValue.length;
+    if (remaining <= len) {
+      range.setStart(node, remaining);
+      range.collapse(true);
+      placed = true;
+      break;
+    }
+    remaining -= len;
+  }
+  if (!placed) {
+    range.selectNodeContents(root);
+    range.collapse(false);
+  }
+  sel.removeAllRanges();
+  sel.addRange(range);
+}
 
 function loadProgress() {
   const raw = get(PROGRESS_KEY, {});
@@ -73,11 +139,13 @@ export function render(view) {
     practice: null,      // active lesson session
     speed: null,         // active / finished speed test
     speedDuration: 60,
+    canvas: { text: loadCanvasDraft() },
   };
 
   let lessonTick = null;
   let advanceTimer = null;
   let speedTick = null;
+  let canvasCleanup = null;
 
   view.innerHTML = `
     <div class="nt-wrap">
@@ -99,6 +167,7 @@ export function render(view) {
 
       <div class="nt-tabs" id="nt-tabs" role="tablist">
         <button type="button" data-tab="lessons" class="nt-tab">${esc(t('Lessons'))}</button>
+        <button type="button" data-tab="canvas" class="nt-tab">${esc(t('Writing Canvas'))}</button>
         <button type="button" data-tab="convert" class="nt-tab">${esc(t('Type & Convert'))}</button>
         <button type="button" data-tab="speed" class="nt-tab">${esc(t('Speed Test'))}</button>
         <button type="button" data-tab="tutorial" class="nt-tab">${esc(t('Tutorial'))}</button>
@@ -136,6 +205,7 @@ export function render(view) {
     clearTimeout(advanceTimer); advanceTimer = null;
     clearInterval(speedTick); speedTick = null;
     if (state.speed) state.speed.running = false;
+    if (canvasCleanup) { canvasCleanup(); canvasCleanup = null; }
   }
 
   function switchTab(tab) {
@@ -886,11 +956,322 @@ export function render(view) {
   }
 
   // =====================================================================
+  // WRITING CANVAS — paste Nepali text, red underline + hover fixes
+  // =====================================================================
+  function renderCanvas() {
+    paintTabs();
+    if (canvasCleanup) { canvasCleanup(); canvasCleanup = null; }
+
+    body.innerHTML = `
+      <div class="np-wrap">
+        <div class="np-head">
+          <div class="np-head-text">
+            <h3>${esc(t('Writing Canvas'))}</h3>
+            <p>${esc(t('Paste or type Nepali text. Mistakes get a red wavy line — hover or tap one to see the correct word.'))}</p>
+          </div>
+          <div class="np-head-actions">
+            <button type="button" class="btn ghost np-mini" id="np-sample">${esc(t('Try example'))}</button>
+            <button type="button" class="btn ghost np-mini" id="np-clear">${esc(t('Clear'))}</button>
+          </div>
+        </div>
+
+        <div class="np-canvas-shell">
+          <div id="np-canvas" class="np-canvas is-empty" contenteditable="true" role="textbox"
+            aria-multiline="true" aria-label="${escAttr(t('Nepali text canvas'))}"
+            spellcheck="false" autocapitalize="off" data-placeholder="${escAttr(t('Paste or type Nepali text here…'))}"></div>
+        </div>
+
+        <div class="np-toolbar">
+          <button type="button" class="btn primary np-action" id="np-fix-all">${esc(t('Fix all'))}</button>
+          <button type="button" class="btn ghost np-action" id="np-copy-corrected">${esc(t('Copy corrected'))}</button>
+          <button type="button" class="btn ghost np-action" id="np-copy-text">${esc(t('Copy text'))}</button>
+        </div>
+
+        <div class="np-summary" id="np-summary"></div>
+        <div class="np-issues" id="np-issues"></div>
+        <div class="np-tip" id="np-tip" role="tooltip" hidden></div>
+      </div>
+    `;
+
+    const canvas = $('#np-canvas');
+    const tip = $('#np-tip');
+    const issueBox = $('#np-issues');
+    const summaryBox = $('#np-summary');
+
+    let text = typeof state.canvas?.text === 'string' ? state.canvas.text : '';
+    let issues = [];
+    let activeIdx = -1;
+    let composing = false;
+    let hideTimer = null;
+    let saveTimer = null;
+
+    function scheduleSave() {
+      clearTimeout(saveTimer);
+      saveTimer = setTimeout(() => {
+        saveTimer = null;
+        set(CANVAS_DRAFT_KEY, text.slice(0, 50000));
+      }, 350);
+    }
+
+    function hideTip() {
+      clearTimeout(hideTimer);
+      hideTimer = null;
+      activeIdx = -1;
+      if (tip) tip.hidden = true;
+      canvas.querySelectorAll('.np-mark.np-active').forEach(el => el.classList.remove('np-active'));
+    }
+
+    function scheduleHideTip() {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => {
+        if (tip && tip.matches(':hover')) return;
+        hideTip();
+      }, 220);
+    }
+
+    function showTip(span, idx) {
+      const issue = issues[idx];
+      if (!issue || !tip) return;
+      clearTimeout(hideTimer);
+      canvas.querySelectorAll('.np-mark.np-active').forEach(el => el.classList.remove('np-active'));
+      span.classList.add('np-active');
+      activeIdx = idx;
+      const typeLabels = { unicode: t('Unicode'), spelling: t('Spelling'), grammar: t('Grammar') };
+      const typeLabel = typeLabels[issue.type] || t('Spelling');
+      tip.innerHTML = `
+        <div class="np-tip-top">
+          <span class="np-tip-badge ${issue.type}">${esc(typeLabel)}</span>
+          <button type="button" class="np-tip-close" aria-label="${escAttr(t('Close'))}">×</button>
+        </div>
+        <div class="np-tip-row">
+          <span class="np-tip-label">${esc(t('Wrong'))}</span>
+          <span class="np-tip-wrong">${esc(issue.word)}</span>
+        </div>
+        <div class="np-tip-row">
+          <span class="np-tip-label">${esc(t('Correct'))}</span>
+          <span class="np-tip-sugg">
+            ${issue.suggestions.map((s, i) => `<button type="button" class="np-fix-btn" data-tip-fix="${i}">${esc(s)}</button>`).join('')}
+          </span>
+        </div>
+        <div class="np-tip-reason">${esc(t(issue.reason))}</div>
+        <div class="np-tip-hint">${esc(t('Tap a correct word to replace.'))}</div>
+      `;
+      tip.hidden = false;
+      const r = span.getBoundingClientRect();
+      const tw = tip.offsetWidth;
+      const th = tip.offsetHeight;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      let left = r.left + r.width / 2 - tw / 2;
+      left = Math.max(8, Math.min(vw - tw - 8, left));
+      let top = r.top - th - 10;
+      if (top < 8) top = r.bottom + 10;
+      if (top + th > vh - 8) top = Math.max(8, vh - th - 8);
+      tip.style.left = `${Math.round(left)}px`;
+      tip.style.top = `${Math.round(top)}px`;
+    }
+
+    function paintPanel() {
+      const hasText = !!text.trim();
+      const count = issues.length;
+      const words = (text.match(/[\u0900-\u0963\u0966-\u097F]+/g) || [])
+        .filter(w => /[\u0904-\u0914\u0915-\u0939\u0958-\u0961\u0978-\u097F]/.test(w)).length;
+      const fixAll = $('#np-fix-all');
+      if (fixAll) fixAll.disabled = !count;
+      if (!hasText) {
+        summaryBox.innerHTML = '';
+        issueBox.innerHTML = `<div class="np-clean-hint">${esc(t('Paste Nepali text above — mistakes will be underlined in red.'))}</div>`;
+        return;
+      }
+      summaryBox.innerHTML = count
+        ? `<span class="np-pill bad">${esc(t('{0} issues found', count))}</span><span class="np-meta">${esc(t('{0} words', words))}</span>`
+        : `<span class="np-pill ok">✓ ${esc(t('No issues found'))}</span><span class="np-meta">${esc(t('{0} words', words))}</span>`;
+      if (!count) {
+        issueBox.innerHTML = `<div class="np-clean-hint ok">✓ ${esc(t('Your Nepali text looks clean.'))}</div>`;
+        return;
+      }
+      issueBox.innerHTML = issues.map((issue, i) => `
+        <div class="np-issue-row ${issue.type}">
+          <div class="np-issue-main">
+            <span class="np-issue-wrong">${esc(issue.word)}</span>
+            <span class="np-issue-arrow">→</span>
+            <span class="np-issue-sugg">
+              ${issue.suggestions.map((s, j) => `<button type="button" class="np-fix-btn ${j === 0 ? 'primary' : ''}" data-issue="${i}" data-fix="${j}">${esc(s)}</button>`).join('')}
+            </span>
+          </div>
+          <div class="np-issue-reason">${esc(t(issue.reason))}</div>
+        </div>`).join('');
+    }
+
+    function update(next) {
+      text = next.text;
+      state.canvas = { text };
+      issues = proofreadNepali(text).issues;
+      hideTip();
+      canvas.classList.toggle('is-empty', !text);
+      canvas.innerHTML = buildMarkedHTML(text, issues);
+      paintPanel();
+      scheduleSave();
+      if (next.focus) {
+        canvas.focus({ preventScroll: true });
+        if (next.caret != null) setCaretOffset(canvas, next.caret);
+      } else if (next.caret != null && document.activeElement === canvas) {
+        setCaretOffset(canvas, next.caret);
+      }
+    }
+
+    function readDomText() {
+      return canvas.textContent.replace(/\u00A0/g, ' ');
+    }
+
+    function insertAtSelection(str) {
+      let sel = getSelectionOffsets(canvas);
+      if (!sel) sel = { start: text.length, end: text.length };
+      const nextText = text.slice(0, sel.start) + str + text.slice(sel.end);
+      update({ text: nextText, caret: sel.start + str.length, focus: true });
+    }
+
+    function handleDomInput() {
+      if (composing) return;
+      const sel = getSelectionOffsets(canvas);
+      const nextText = readDomText();
+      update({ text: nextText, caret: sel ? sel.end : nextText.length });
+    }
+
+    function applySuggestion(issue, suggestion) {
+      if (!issue || suggestion == null) return;
+      const nextText = text.slice(0, issue.start) + suggestion + text.slice(issue.end);
+      const caret = issue.start + suggestion.length;
+      hideTip();
+      update({ text: nextText, caret, focus: true });
+      haptic(10);
+    }
+
+    canvas.addEventListener('input', handleDomInput);
+    canvas.addEventListener('compositionstart', () => { composing = true; });
+    canvas.addEventListener('compositionend', () => { composing = false; handleDomInput(); });
+
+    canvas.addEventListener('beforeinput', e => {
+      if (e.inputType === 'insertParagraph' || e.inputType === 'insertLineBreak') {
+        e.preventDefault();
+        insertAtSelection('\n');
+      }
+    });
+
+    canvas.addEventListener('keydown', e => {
+      if (e.isComposing) return;
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        insertAtSelection('\n');
+      } else if (e.key === 'Escape') {
+        hideTip();
+      }
+    });
+
+    canvas.addEventListener('paste', e => {
+      e.preventDefault();
+      const raw = e.clipboardData?.getData('text/plain') ?? '';
+      const clean = raw.replace(/\r\n?/g, '\n').replace(/\u00A0/g, ' ');
+      if (!clean) return;
+      insertAtSelection(clean);
+      haptic(8);
+    });
+
+    canvas.addEventListener('mouseover', e => {
+      const mark = e.target.closest?.('.np-mark');
+      if (mark && canvas.contains(mark)) showTip(mark, Number(mark.dataset.issue));
+    });
+    canvas.addEventListener('mouseout', e => {
+      const mark = e.target.closest?.('.np-mark');
+      if (mark) scheduleHideTip();
+    });
+    canvas.addEventListener('click', e => {
+      const mark = e.target.closest?.('.np-mark');
+      if (mark && canvas.contains(mark)) showTip(mark, Number(mark.dataset.issue));
+      else hideTip();
+    });
+
+    tip.addEventListener('mouseenter', () => clearTimeout(hideTimer));
+    tip.addEventListener('mouseleave', scheduleHideTip);
+    tip.addEventListener('click', e => {
+      if (e.target.closest('.np-tip-close')) { hideTip(); return; }
+      const btn = e.target.closest('[data-tip-fix]');
+      if (!btn) return;
+      const issue = issues[activeIdx];
+      const suggestion = issue?.suggestions[Number(btn.dataset.tipFix)];
+      if (issue && suggestion != null) applySuggestion(issue, suggestion);
+    });
+
+    issueBox.addEventListener('click', e => {
+      const btn = e.target.closest('[data-issue][data-fix]');
+      if (!btn) return;
+      const issue = issues[Number(btn.dataset.issue)];
+      const suggestion = issue?.suggestions[Number(btn.dataset.fix)];
+      if (issue && suggestion != null) applySuggestion(issue, suggestion);
+    });
+
+    $('#np-fix-all').addEventListener('click', () => {
+      if (!issues.length) return;
+      const count = issues.length;
+      const fixed = applyCorrections(text, issues);
+      if (fixed === text) return;
+      update({ text: fixed, caret: fixed.length, focus: true });
+      toast(esc(t('{0} corrections applied', count)));
+      haptic(14);
+    });
+
+    $('#np-copy-corrected').addEventListener('click', () => {
+      if (!text.trim()) return;
+      const fixed = applyCorrections(text, issues);
+      copyText(fixed).then(() => toast(esc(t('Copied to clipboard ✨'))));
+    });
+
+    $('#np-copy-text').addEventListener('click', () => {
+      if (!text.trim()) return;
+      copyText(text).then(() => toast(esc(t('Copied to clipboard ✨'))));
+    });
+
+    $('#np-clear').addEventListener('click', () => {
+      if (!text) return;
+      update({ text: '', caret: 0, focus: true });
+    });
+
+    $('#np-sample').addEventListener('click', () => {
+      update({ text: CANVAS_SAMPLE, caret: CANVAS_SAMPLE.length, focus: true });
+      haptic(8);
+    });
+
+    function onDocPointerDown(e) {
+      if (e.target.closest?.('.np-mark') || tip.contains(e.target)) return;
+      hideTip();
+    }
+    document.addEventListener('pointerdown', onDocPointerDown);
+
+    const onResize = () => hideTip();
+    const onScroll = () => hideTip();
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
+
+    canvasCleanup = () => {
+      clearTimeout(hideTimer);
+      clearTimeout(saveTimer);
+      document.removeEventListener('pointerdown', onDocPointerDown);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
+      set(CANVAS_DRAFT_KEY, text.slice(0, 50000));
+    };
+
+    update({ text, caret: null, focus: false });
+  }
+
+  // =====================================================================
   // BODY ROUTER
   // =====================================================================
   function paintBody() {
     if (state.tab === 'lessons') {
       if (state.practice) renderPractice(); else renderLessonList();
+    } else if (state.tab === 'canvas') {
+      renderCanvas();
     } else if (state.tab === 'convert') {
       renderConvert();
     } else if (state.tab === 'speed') {
