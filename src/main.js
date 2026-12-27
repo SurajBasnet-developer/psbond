@@ -85,6 +85,7 @@ const ROUTES = [
   { id: 'more', label: 'More', icon: 'grid' },
 ];
 const SIDE_EXTRA = [
+  { id: 'answer-sheets', label: 'Answer Sheets', icon: 'clipboard' },
   { id: 'dance', label: 'Dance', icon: 'music' },
   { id: 'motivation', label: 'Motivation', icon: 'sparkle' },
   { id: 'news', label: 'News', icon: 'news' },
@@ -111,6 +112,7 @@ sidebar.innerHTML = `
 
 // "More" — the premium hub: greeting · quick actions · flagship card · grouped services
 const HUB_TAG = {
+  'answer-sheets': 'Offline grading, totals, grades & print-ready sheets',
   dance: 'Beat studio & dance cardio', motivation: 'Quotes & affirmations', news: 'Live headlines from Nepal & beyond',
   care: 'Relationships & gratitude', library: 'All exercises A–Z', books: 'Best self-help books, distilled',
   scriptures: 'Free Hindu books — Gita, Chalisa & more', melodies: 'Generated meditation music',
@@ -119,6 +121,7 @@ const HUB_TAG = {
   settings: 'Profile, theme, install',
 };
 const HUB_EMOJI = {
+  'answer-sheets': '📝',
   dance: '💃', motivation: '💫', news: '📰', care: '💞', library: '📚', books: '📖',
   scriptures: '🕉️', melodies: '🎵', dates: '📅', calendar: '🗓️', ghargym: '🏠', fasting: '🙏', settings: '⚙️',
 };
@@ -126,7 +129,7 @@ const HUB_GROUPS = [
   { name: 'Workout & Body', ne: 'शरीर', dot: '#ff9a6b', tile: 't-work', ids: ['dance', 'ghargym', 'library'] },
   { name: 'Mind & Soul', ne: 'मन र आत्मा', dot: '#9d7bff', tile: 't-soul', ids: ['scriptures', 'melodies', 'fasting', 'care'] },
   { name: 'Knowledge', ne: 'ज्ञान', dot: '#4f8cff', tile: 't-know', ids: ['news', 'books', 'motivation'] },
-  { name: 'Tools', ne: 'औजार', dot: '#2dd4a7', tile: 't-tool', ids: ['dates', 'calendar', 'settings'] },
+  { name: 'Tools', ne: 'औजार', dot: '#2dd4a7', tile: 't-tool', ids: ['answer-sheets', 'dates', 'calendar', 'settings'] },
 ];
 
 const soStreak = so => {
@@ -231,6 +234,7 @@ async function route() {
   const params = Object.fromEntries(new URLSearchParams(query || ''));
 
   cleanup?.();
+  cleanup = null;
   stopMelody();
   const { stopSession } = await import('./views/mind.js');
   stopSession();
@@ -240,6 +244,7 @@ async function route() {
   // 🔒 hidden admin — exists only at the unique link from data/notices.js
   if (routeId === ADMIN_ROUTE) {
     currentRoute = 'admin';
+    document.body.classList.remove('route-wide');
     try {
       const mod = await import('./views/admin.js');
       mod.render(view, params);
@@ -252,6 +257,8 @@ async function route() {
 
   const id = ROUTES.some(r => r.id === routeId) || SIDE_EXTRA.some(r => r.id === routeId) ? routeId : 'home';
   currentRoute = id;
+  // Answer Sheets uses a wider workspace shell (sidebar 240px + generous canvas).
+  document.body.classList.toggle('route-wide', id === 'answer-sheets');
 
   document.querySelectorAll('.nav a, .sidebar a').forEach(a => {
     const target = a.dataset.route === id ? a : (id === 'more' && a.dataset.route === 'more' ? a : null);
@@ -262,7 +269,8 @@ async function route() {
   try {
     if (id === 'more') return renderMore(view);
     const mod = await import(`./views/${id}.js`);
-    mod.render(view, params);
+    const result = mod.render(view, params);
+    if (typeof result === 'function') cleanup = result;
   } catch (err) {
     console.error(err);
     view.innerHTML = `<div class="empty"><div class="e">😅</div>${esc(t('Something went wrong loading this page.'))}<br><span class="small">${err.message}</span></div>`;
