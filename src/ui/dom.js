@@ -47,6 +47,7 @@ export const ICONS = {
   open: '<path d="M14 4h6v6"/><path d="M20 4l-8.5 8.5"/><path d="M18 13.5v5A1.5 1.5 0 0 1 16.5 20h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H11"/>',
   medal: '<circle cx="12" cy="9" r="5.2"/><path d="M8.4 13.2 6 21l6-2.8L18 21l-2.4-7.8"/><path d="M12 6.4l.9 1.8 2 .3-1.4 1.4.3 2-1.8-.9-1.8.9.3-2-1.4-1.4 2-.3z" fill="currentColor" stroke="none"/>',
   clipboard: '<rect x="5" y="4.5" width="14" height="16.5" rx="2.5"/><path d="M9 4.5V3.2h6v1.3M9 9.5h6M9 13h6M9 16.5h3.8"/>',
+  calculator: '<rect x="4" y="2.5" width="16" height="19" rx="2.6"/><path d="M8 6.8h8"/><path d="M8 11h.01M12 11h.01M16 11h.01M8 14.6h.01M12 14.6h.01M16 14.6h.01M8 18.2h.01M12 18.2h.01M16 18.2h.01"/>',
 };
 
 export function icon(name, cls = '') {

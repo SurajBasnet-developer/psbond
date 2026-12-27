@@ -86,6 +86,7 @@ const ROUTES = [
 ];
 const SIDE_EXTRA = [
   { id: 'answer-sheets', label: 'Answer Sheets', icon: 'clipboard' },
+  { id: 'marks', label: 'Marks Calculator', icon: 'calculator' },
   { id: 'dance', label: 'Dance', icon: 'music' },
   { id: 'motivation', label: 'Motivation', icon: 'sparkle' },
   { id: 'news', label: 'News', icon: 'news' },
@@ -113,6 +114,7 @@ sidebar.innerHTML = `
 // "More" — the premium hub: greeting · quick actions · flagship card · grouped services
 const HUB_TAG = {
   'answer-sheets': 'Offline grading, totals, grades & print-ready sheets',
+  marks: 'Quick total, average, % and grade',
   dance: 'Beat studio & dance cardio', motivation: 'Quotes & affirmations', news: 'Live headlines from Nepal & beyond',
   care: 'Relationships & gratitude', library: 'All exercises A–Z', books: 'Best self-help books, distilled',
   scriptures: 'Free Hindu books — Gita, Chalisa & more', melodies: 'Generated meditation music',
@@ -121,7 +123,7 @@ const HUB_TAG = {
   settings: 'Profile, theme, install',
 };
 const HUB_EMOJI = {
-  'answer-sheets': '📝',
+  'answer-sheets': '📝', marks: '🧮',
   dance: '💃', motivation: '💫', news: '📰', care: '💞', library: '📚', books: '📖',
   scriptures: '🕉️', melodies: '🎵', dates: '📅', calendar: '🗓️', ghargym: '🏠', fasting: '🙏', settings: '⚙️',
 };
@@ -129,7 +131,7 @@ const HUB_GROUPS = [
   { name: 'Workout & Body', ne: 'शरीर', dot: '#ff9a6b', tile: 't-work', ids: ['dance', 'ghargym', 'library'] },
   { name: 'Mind & Soul', ne: 'मन र आत्मा', dot: '#9d7bff', tile: 't-soul', ids: ['scriptures', 'melodies', 'fasting', 'care'] },
   { name: 'Knowledge', ne: 'ज्ञान', dot: '#4f8cff', tile: 't-know', ids: ['news', 'books', 'motivation'] },
-  { name: 'Tools', ne: 'औजार', dot: '#2dd4a7', tile: 't-tool', ids: ['answer-sheets', 'dates', 'calendar', 'settings'] },
+  { name: 'Tools', ne: 'औजार', dot: '#2dd4a7', tile: 't-tool', ids: ['answer-sheets', 'marks', 'dates', 'calendar', 'settings'] },
 ];
 
 const soStreak = so => {
